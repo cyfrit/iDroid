@@ -72,6 +72,102 @@ int main(void) {
   bad |= a[11] != 0x44;
   if (bad) printf("the regions differ\n");
 
+  // Export part of the alias as a memory entry. A producer (launchservicesd)
+  // keeps writing through the original address after clients map the entry.
+  const size_t off = 64 * 1024;
+  memory_object_size_t len = 64 * 1024;
+  mach_port_t self = mach_task_self(), entry = MACH_PORT_NULL;
+  vm_address_t view = 0;
+  vm_prot_t rw = VM_PROT_READ | VM_PROT_WRITE;
+  kern_return_t kr = mach_make_memory_entry_64(self, &len, (vm_address_t)(b + off), rw, &entry, MACH_PORT_NULL);
+  if (!kr) kr = vm_map(self, &view, len, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE, rw, rw, VM_INHERIT_SHARE);
+  if (!kr) {
+    vm_address_t private_view = 0;
+    a[off] = 0x19;
+    if (vm_map(self, &private_view, len, 0, VM_FLAGS_ANYWHERE, entry, 0, TRUE, rw, rw, VM_INHERIT_COPY)) {
+      bad = 1;
+    } else {
+      a[off] = 0x23;
+      if (*(volatile uint8_t*)private_view != 0x19) {
+        printf("private entry mapping followed a shared write\n");
+        bad = 1;
+      }
+      vm_deallocate(self, private_view, len);
+    }
+  }
+  if (entry) mach_port_deallocate(self, entry);
+  if (kr) {
+    printf("export remapped pages: kr %d\n", kr);
+    bad = 1;
+  } else {
+    volatile uint8_t* client = (volatile uint8_t*)view;
+    a[off + 1] = 0x71;
+    bad |= client[1] != 0x71;
+    client[2] = 0x72;
+    bad |= a[off + 2] != 0x72 || c[off + 2] != 0x72;
+    vm_deallocate(self, view, len);
+  }
+
+  // A copy of a shared alias must keep the old bytes even on pages the copy
+  // hasn't written to. A clean MAP_PRIVATE page would still follow the file.
+  vm_address_t snapshot = 0;
+  vm_prot_t cur = 0, max = 0;
+  a[off] = 0x5A;
+  kr = vm_remap(self, &snapshot, len, 0, VM_FLAGS_ANYWHERE, self, (vm_address_t)(b + off),
+                TRUE, &cur, &max, VM_INHERIT_COPY);
+  if (kr) {
+    printf("copy remapped pages: kr %d\n", kr);
+    bad = 1;
+  } else {
+    volatile uint8_t* copy = (volatile uint8_t*)snapshot;
+    a[off] = 0xA5;
+    if (copy[0] != 0x5A || b[off] != 0xA5) {
+      printf("copy followed a write through the original mapping\n");
+      bad = 1;
+    }
+    copy[0] = 0x33;
+    bad |= a[off] != 0xA5;
+    vm_deallocate(self, snapshot, len);
+  }
+
+  // An unreadable source must never produce a successful, zero-filled copy.
+  // A failed copy must leave the fixed destination alone.
+  snapshot = (vm_address_t)(b + k);
+  b[k] = 0x49;
+  if (mprotect(b + off, len, PROT_NONE)) { printf("FAILED\n"); return 0; }
+  kr = vm_remap(self, &snapshot, len, 0, VM_FLAGS_OVERWRITE, self, (vm_address_t)(b + off),
+                TRUE, &cur, &max, VM_INHERIT_COPY);
+  if (mprotect(b + off, len, PROT_READ | PROT_WRITE)) { printf("FAILED\n"); return 0; }
+  if (kr == KERN_PROTECTION_FAILURE) {
+    bad |= b[k] != 0x49;
+  } else if (kr || mprotect((void*)snapshot, len, PROT_READ) || *(volatile uint8_t*)snapshot != 0xA5) {
+    printf("protected remap lost the source bytes: kr %d\n", kr);
+    bad = 1;
+  }
+
+  // Overwriting the source itself must capture the old data before detaching
+  // the destination from the other aliases.
+  snapshot = (vm_address_t)(b + off);
+  kr = vm_remap(self, &snapshot, len, 0, VM_FLAGS_OVERWRITE, self, snapshot,
+                TRUE, &cur, &max, VM_INHERIT_COPY);
+  a[off] = 0x3C;
+  if (kr || snapshot != (vm_address_t)(b + off) || b[off] != 0xA5 || c[off] != 0x3C) {
+    printf("in-place remap lost data or kept sharing: kr %d\n", kr);
+    bad = 1;
+  }
+
+  // Shift two blocks by one: the overlapping block must be read before
+  // either destination block replaces it.
+  snapshot = (vm_address_t)(c + off);
+  a[0] = 0x27;
+  kr = vm_remap(self, &snapshot, 2 * off, 0, VM_FLAGS_OVERWRITE, self, (vm_address_t)c,
+                TRUE, &cur, &max, VM_INHERIT_COPY);
+  a[off] = 0x41;
+  if (kr || c[off] != 0x27 || c[2 * off] != 0x3C) {
+    printf("partially overlapping remap lost data: kr %d\n", kr);
+    bad = 1;
+  }
+
   // JavaScriptCore writes through an alias and executes from the original mapping,
   // including when the original view is RX and the alias is remapped RW (W^X).
   uint8_t* code = mmap(NULL, k, PROT_READ | PROT_WRITE | PROT_EXEC,

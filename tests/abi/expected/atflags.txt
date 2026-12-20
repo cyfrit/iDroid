@@ -1,0 +1,66 @@
+fstatat flag 0: r=0 errno=0
+fstatat flag 0 of no name: r=-1 errno=2
+fstatat flag 0x10: r=-1 errno=22
+fstatat flag 0x10 of no name: r=-1 errno=22
+fstatat flag 0x20: r=0 errno=0
+fstatat flag 0x20 of no name: r=-1 errno=2
+fstatat flag 0x40: r=-1 errno=22
+fstatat flag 0x40 of no name: r=-1 errno=22
+fstatat flag 0x80: r=-1 errno=22
+fstatat flag 0x80 of no name: r=-1 errno=22
+fstatat flag 0x100: r=-1 errno=22
+fstatat flag 0x100 of no name: r=-1 errno=22
+fstatat flag 0x1000: r=-1 errno=22
+fstatat flag 0x1000 of no name: r=-1 errno=22
+fstatat flag 0x4000: r=-1 errno=22
+fstatat flag 0x4000 of no name: r=-1 errno=22
+fstatat flag 0x10000: r=-1 errno=22
+fstatat flag 0x10000 of no name: r=-1 errno=22
+fstatat flag 0x40000000: r=-1 errno=22
+fstatat flag 0x40000000 of no name: r=-1 errno=22
+fchmodat flag 0: r=0 errno=0
+fchmodat flag 0 of no name: r=-1 errno=2
+fchmodat flag 0x10: r=-1 errno=22
+fchmodat flag 0x10 of no name: r=-1 errno=22
+fchmodat flag 0x20: r=0 errno=0
+fchmodat flag 0x20 of no name: r=-1 errno=2
+fchmodat flag 0x40: r=-1 errno=22
+fchmodat flag 0x40 of no name: r=-1 errno=22
+fchmodat flag 0x80: r=-1 errno=22
+fchmodat flag 0x80 of no name: r=-1 errno=22
+fchmodat flag 0x100: r=-1 errno=22
+fchmodat flag 0x100 of no name: r=-1 errno=22
+fchmodat flag 0x1000: r=-1 errno=22
+fchmodat flag 0x1000 of no name: r=-1 errno=22
+fchmodat flag 0x4000: r=-1 errno=22
+fchmodat flag 0x4000 of no name: r=-1 errno=22
+fchmodat flag 0x10000: r=-1 errno=22
+fchmodat flag 0x10000 of no name: r=-1 errno=22
+fchmodat flag 0x40000000: r=-1 errno=22
+fchmodat flag 0x40000000 of no name: r=-1 errno=22
+fchownat flag 0: r=0 errno=0
+fchownat flag 0 of no name: r=-1 errno=2
+fchownat flag 0x10: r=-1 errno=22
+fchownat flag 0x10 of no name: r=-1 errno=22
+fchownat flag 0x20: r=0 errno=0
+fchownat flag 0x20 of no name: r=-1 errno=2
+fchownat flag 0x40: r=-1 errno=22
+fchownat flag 0x40 of no name: r=-1 errno=22
+fchownat flag 0x80: r=-1 errno=22
+fchownat flag 0x80 of no name: r=-1 errno=22
+fchownat flag 0x100: r=-1 errno=22
+fchownat flag 0x100 of no name: r=-1 errno=22
+fchownat flag 0x1000: r=-1 errno=22
+fchownat flag 0x1000 of no name: r=-1 errno=22
+fchownat flag 0x4000: r=-1 errno=22
+fchownat flag 0x4000 of no name: r=-1 errno=22
+fchownat flag 0x10000: r=-1 errno=22
+fchownat flag 0x10000 of no name: r=-1 errno=22
+fchownat flag 0x40000000: r=-1 errno=22
+fchownat flag 0x40000000 of no name: r=-1 errno=22
+fstatat AT_REALDEV: r=0 errno=0
+fchmodat AT_REALDEV: r=-1 errno=22
+fchmodat AT_FDONLY: r=-1 errno=22
+fchownat AT_REALDEV: r=-1 errno=22
+fchownat AT_FDONLY: r=-1 errno=22
+end: reached

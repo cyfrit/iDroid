@@ -1,0 +1,30 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_lan">Lokales Netzwerk</string>
+    <string name="net_lan_on">Erlaubt · Zugriff in den Android-Einstellungen verwalten</string>
+    <string name="net_lan_off">Gast-Apps erlauben, sich mit Geräten in deinem lokalen Netzwerk zu verbinden</string>
+    <string name="net_check">Netzwerkdiagnose</string>
+    <string name="net_check_detail">Android-Konnektivität, DNS des Gasts und HTTPS prüfen</string>
+    <string name="net_host">Android · %s</string>
+    <string name="net_validated">Internet verifiziert</string>
+    <string name="net_unverified">Internet nicht verifiziert</string>
+    <string name="net_unknown">Status unbekannt</string>
+    <string name="net_offline">Kein aktives Netzwerk</string>
+    <string name="net_consent">Gastnetzwerk noch nicht getestet. Einen Test in %1$s ausführen? Er prüft die Schnittstelle, löst example.com auf und sendet eine HTTPS-HEAD-Anfrage an https://example.com/ ohne Cookies, Anmeldedaten oder Dateien. Die Website kann deine öffentliche IP-Adresse sehen.</string>
+    <string name="net_run">Test ausführen</string>
+    <string name="net_not_running">Gast nicht getestet. Starte das gewählte System und versuche es erneut.</string>
+    <string name="net_unavailable">Kein Gast-Ergebnis. Prüfe, ob der Gast die aktuelle Version des iDroid-Helfers ausführt.</string>
+    <string name="net_in_progress">%s wird geprüft…</string>
+    <string name="net_busy">In %s läuft noch ein vorheriger Test. Versuche es später erneut.</string>
+    <string name="net_previous">Vorheriger Test\n\n%s</string>
+    <string name="net_report">%1$s · example.com\nSchnittstelle (en0 IPv4) · %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">Bestanden</string>
+    <string name="net_failed">Fehlgeschlagen</string>
+    <string name="net_timeout">Zeitüberschreitung</string>
+    <string name="net_skipped">Nicht getestet</string>
+    <string name="net_http">Verbunden, Server hat einen Nicht-2xx-Status zurückgegeben</string>
+    <string name="net_tls">TLS- oder Zertifikatsfehler</string>
+    <string name="net_context">VPN · %1$s\nPrivates DNS · %2$s</string>
+    <string name="net_enabled">Ein</string>
+    <string name="net_disabled">Aus</string>
+</resources>

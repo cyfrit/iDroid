@@ -207,6 +207,18 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 			f := video
 			if strings.Contains(p, "Photo") {
 				f = format
+			} else {
+				// Keep the physical stream across resolution changes, but give
+				// each explicit preset its own output geometry (#2658, #3452).
+				for _, size := range [][2]int{{640, 480}, {1920, 1080}, {3840, 2160}} {
+					w, h := size[0], size[1]
+					key := fmt.Sprintf("%dx%d", w, h)
+					if strings.HasSuffix(p, key) && lens.Width >= w && lens.Height >= h {
+						f = key
+						formats[f] = map[string]any{"Width": w, "Height": h, "CaptureStreamFormat": format, "MaxFrameRateOverride": 30}
+						break
+					}
+				}
 			}
 			presets[p] = map[string]any{"DeviceFormat": f, "MinFrameRate": 15, "MaxFrameRate": 30}
 		}
@@ -262,8 +274,10 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 				common[k] = false
 			}
 		}
-		if _, ok := common["SemanticRenderingVersion"]; ok {
-			common["SemanticRenderingVersion"] = 0
+		for _, k := range []string{"SemanticRenderingVersion", "SWFRVersion", "DCProcessorVersion"} {
+			if _, ok := common[k]; ok {
+				common[k] = 0
+			}
 		}
 	}
 	return plist.Marshal(profile, plist.BinaryFormat)

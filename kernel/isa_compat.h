@@ -15,6 +15,7 @@ bool emulates_address_pac();
 bool emulates_generic_pac();
 const uint64_t* generic_key();
 void set_pacga_stubs(bool on);
+void set_soft_pacga(bool on);
 bool pacga_stubs();
 bool emulate(ucontext_t* uc);
 

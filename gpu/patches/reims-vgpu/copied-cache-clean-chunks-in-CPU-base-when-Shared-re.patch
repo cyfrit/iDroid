@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alan Heverton <alanheverton7@gmail.com>
+Date: Thu, 17 Dec 2026 11:34:01 -0300
+Subject: [PATCH] copied: cache clean chunks in CPU base when Shared reads are
+ slow
+
+Drivers like Samsung Xclipse (SPAL 25.1.864 on Exynos 1580) lack
+VK_EXT_external_memory_host (routing 100% of imports through copied.rs)
+and map HOST_CACHED Shared blocks as VM_IO|VM_PFNMAP (~1.2 GB/s CPU
+read vs ~25 GB/s cached RAM, 20x slower). Comparing clean read-only
+chunks directly against the Vulkan Shared mapping stalled rvg-queue
+for 44-56 s over 12-15 minutes of macOS playback (~118-152 MB/s).
+
+Probe Shared vs cached RAM read bandwidth once on the first Merges
+import (>= 64 KiB) using a 3-round minimum 256 KiB scan. When Shared
+reads are >= 4x slower than RAM and below ~5 GiB/s, populate the
+already-reserved CPU-cached Base lazily on first read-only sync so
+subsequent clean comparisons never read uncached Vulkan memory.
+
+Measured on Tab S10 FE+ (Exynos 1580 / Xclipse 540, 2560x1600 Retina):
+- 60s 1080p playback sync time: 3148 ms (118 MB/s) -> 291 ms (2346 MB/s, 19.9x)
+- swap-to-picture median: 10.5-13.8 ms (22-27 fps) -> 3.6-4.4 ms (30.0 fps locked)
+- Extra RAM (rt-copied-base-most-kib): ~17.7 MiB
+
+Upstream-Status: Pending
+Signed-off-by: Alan Heverton <alanheverton7@gmail.com>
+---
+ .../src/rt_platform/copied.rs                 | 172 +++++++++++++++++-
+ 1 file changed, 168 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 442f06152b9d545025296b9c45ed9b0b55cb4a07..d9e00a31ac7cc80a239d4109769afb2260557bb7 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -250,7 +250,7 @@ use std::iter::Peekable;
+ use std::ops::Range;
+ use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+-use std::sync::{Arc, Weak};
++use std::sync::{Arc, OnceLock, Weak};
+ 
+ use metal2vulkan_runtime as rt;
+ 
+@@ -674,6 +674,119 @@ impl std::fmt::Display for Uncopied {
+     }
+ }
+ 
++/// Cached result of the one-time probe checking whether CPU reads from `rt`'s `MemoryClass::Shared`
++/// mappings are uncached/write-combining (for example, Samsung Xclipse's proprietary Vulkan driver
++/// advertises `VK_MEMORY_PROPERTY_HOST_CACHED_BIT` on `VM_IO | VM_PFNMAP` mappings whose CPU reads
++/// run ~20x slower than normal cached RAM).
++static SHARED_READS_SLOW: OnceLock<bool> = OnceLock::new();
++
++/// Reads `len` bytes sequentially using the same access pattern as [`chunk_matches`], without
++/// early exit, so the probe measures pure CPU read bandwidth even if guest pages change.
++///
++/// # Safety
++///
++/// `ptr` is readable for `len` bytes and `len` is a multiple of 64.
++unsafe fn scan_bytes(ptr: *const u8, len: usize) -> u64 {
++    #[cfg(target_arch = "aarch64")]
++    {
++        use std::arch::aarch64::{veorq_u8, vgetq_lane_u64, vld1q_u8, vreinterpretq_u64_u8};
++        let mut a0 = unsafe { vld1q_u8(ptr) };
++        let mut a1 = a0;
++        let mut a2 = a0;
++        let mut a3 = a0;
++        let mut off = 0usize;
++        while off < len {
++            // SAFETY: `off + 64 <= len` and `ptr` is readable for `len` bytes.
++            unsafe {
++                a0 = veorq_u8(a0, vld1q_u8(ptr.add(off)));
++                a1 = veorq_u8(a1, vld1q_u8(ptr.add(off + 16)));
++                a2 = veorq_u8(a2, vld1q_u8(ptr.add(off + 32)));
++                a3 = veorq_u8(a3, vld1q_u8(ptr.add(off + 48)));
++            }
++            off += 64;
++        }
++        let all = unsafe { veorq_u8(veorq_u8(a0, a1), veorq_u8(a2, a3)) };
++        let lanes = unsafe { vreinterpretq_u64_u8(all) };
++        std::hint::black_box(unsafe { vgetq_lane_u64::<0>(lanes) ^ vgetq_lane_u64::<1>(lanes) })
++    }
++    #[cfg(not(target_arch = "aarch64"))]
++    {
++        let words = ptr.cast::<u64>();
++        let mut acc = 0u64;
++        for i in 0..(len / 8) {
++            // SAFETY: `i * 8 + 8 <= len` and `ptr` is readable for `len` bytes.
++            acc ^= unsafe { words.add(i).read_unaligned() };
++        }
++        std::hint::black_box(acc)
++    }
++}
++
++/// Measures the minimum elapsed nanoseconds across `rounds` runs of reading `passes * len` bytes
++/// from `ptr`, filtering out scheduler preemption spikes.
++///
++/// # Safety
++///
++/// `ptr` is readable for `len` bytes and `len` is a multiple of 64.
++unsafe fn probe_read_min_ns(ptr: *const u8, len: usize, passes: usize, rounds: usize) -> u64 {
++    let clock = crate::os::OsClock::new();
++    // Warm up caches/TLB.
++    let _ = unsafe { scan_bytes(std::hint::black_box(ptr), len) };
++    let mut best = u64::MAX;
++    for _ in 0..rounds {
++        let start = clock.now_mono();
++        for _ in 0..passes {
++            let _ = unsafe { scan_bytes(std::hint::black_box(ptr), len) };
++        }
++        let elapsed = u64::try_from(
++            clock.now_mono().saturating_duration_since(start).as_nanos(),
++        )
++        .unwrap_or(u64::MAX);
++        if elapsed < best {
++            best = elapsed;
++        }
++    }
++    best
++}
++
++/// Returns whether CPU reads from `rt`'s `MemoryClass::Shared` copy mapping are significantly
++/// slower than normal cached CPU RAM (e.g., `VM_IO` / write-combining mappings on drivers that
++/// report `HOST_CACHED` without enabling CPU caching).
++///
++/// # Safety
++///
++/// `copy` is readable for `cap` bytes.
++unsafe fn shared_reads_slow(copy: NonNull<u8>, cap: usize) -> bool {
++    const PROBE_BYTES: usize = 64 * 1024;
++    const PROBE_PASSES: usize = 4;
++    const PROBE_ROUNDS: usize = 3;
++    const SLOW_RATIO: u64 = 4;
++    // 256 KiB in 50 us ~= 5.1 GiB/s ceiling; cached ARM64 L2/RAM reads run at 15-28 GiB/s while
++    // uncached/WC Shared reads on Samsung Xclipse run at ~1.2 GiB/s (~200 us).
++    const MIN_SLOW_NS: u64 = 50_000;
++
++    if let Some(&cached) = SHARED_READS_SLOW.get() {
++        return cached;
++    }
++    if cap < PROBE_BYTES {
++        return false;
++    }
++    *SHARED_READS_SLOW.get_or_init(|| {
++        let ram = vec![0x5au8; PROBE_BYTES];
++        // SAFETY: `ram` and `copy` are both readable for `PROBE_BYTES` (a multiple of 64).
++        let ram_ns = unsafe { probe_read_min_ns(ram.as_ptr(), PROBE_BYTES, PROBE_PASSES, PROBE_ROUNDS) };
++        let copy_ns =
++            unsafe { probe_read_min_ns(copy.as_ptr(), PROBE_BYTES, PROBE_PASSES, PROBE_ROUNDS) };
++        let slow = copy_ns >= ram_ns.saturating_mul(SLOW_RATIO) && copy_ns >= MIN_SLOW_NS;
++        log::info!(
++            target: "reims_vgpu_vulkan::rt_platform",
++            "copied: Shared CPU read probe: copy {} us vs RAM {} us per 256 KiB -> shadow_reads={slow}",
++            copy_ns / 1_000,
++            ram_ns / 1_000,
++        );
++        slow
++    })
++}
++
+ /// A copy of the `len` bytes of whole pages at `pages`, made on `device` (the module's docs), of
+ /// `kind`: its block, the pages' first byte at its start, the GPU's writes to it dropped at each
+ /// completion where the kind drops them ("Writes dropped", "Unchanging pages"), counted with its
+@@ -704,6 +817,10 @@ pub(super) unsafe fn import(
+     // holds.
+     let copied = unsafe { Copied::new(pages, len.to_usize(), kind, (copy, cap, Some(block))) };
+     let mut copied = copied.ok_or(Uncopied::NoMemory)?;
++    if kind == Kind::Merges {
++        // SAFETY: `copy` is mapped readable for `cap` bytes while `copied` holds its block.
++        copied.shadow_reads = unsafe { shared_reads_slow(copy, cap) };
++    }
+     if kind == Kind::Drops {
+         copied.why = crate::core::platform::values::pages_why();
+     }
+@@ -1878,6 +1995,9 @@ pub struct Copied {
+     /// For [`Kind::Drops`]: how many committed command buffers with a writing use are still in
+     /// flight over this copy.
+     writers_in_flight: AtomicUsize,
++    /// When `true`, cache read-only chunks in CPU-cached [`Self::base`] on first sync instead of
++    /// repeatedly reading from `self.copy` (avoids ~20x slower uncached/WC `vkMapMemory` reads).
++    shadow_reads: bool,
+ }
+ 
+ // SAFETY: the pointers are to the pages, which stay mapped until the copy's release runs, and to
+@@ -1964,6 +2084,7 @@ impl Copied {
+             release: Mutex::new(None),
+             gpu_dirty: AtomicBool::new(false),
+             writers_in_flight: AtomicUsize::new(0),
++            shadow_reads: false,
+         })
+     }
+ 
+@@ -1995,10 +2116,11 @@ impl Copied {
+         for chunk in chunks.flatten() {
+             scanned += CHUNK.to_u64();
+             let at = chunk * CHUNK;
+-            // An unchanged chunk still needs its first writable snapshot. Give it
++            // An unchanged chunk still needs its first writable snapshot (or a CPU-cached baseline
++            // when `self.shadow_reads` is set because `self.copy` is uncached/WC). Give it
+             // exactly the bytes this compare reads, even if the guest writes again.
+-            let give =
+-                !base.is_given(chunk) && writes.as_mut().is_some_and(|runs| reaches(runs, chunk));
++            let give = !base.is_given(chunk)
++                && (self.shadow_reads || writes.as_mut().is_some_and(|runs| reaches(runs, chunk)));
+             // SAFETY: the chunk lies in the pages and in their copy, both live for the sync.
+             let home = unsafe { self.home.as_ptr().add(at) };
+             let copy = unsafe { self.copy.as_ptr().add(at) };
+@@ -3902,4 +4024,46 @@ mod tests {
+         );
+         Ok(())
+     }
++
++    #[test]
++    fn shadow_reads_caches_clean_chunks_in_cpu_base() -> Result<(), &'static str> {
++        let mut pages = chunks(2);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: `pages` outlives `copied`.
++        let mut copied = unsafe { copy_of(home, 2 * CHUNK, Kind::Merges) }.ok_or("copy")?;
++        copied.shadow_reads = true;
++        let both = || std::iter::once(0..2);
++
++        // First read-only sync populates CPU-cached `base` for touched chunks.
++        assert_eq!(copied.copy_in(both()), (0, (2 * CHUNK).to_u64()));
++        assert_eq!(copied.base_bytes(), (2 * CHUNK).to_u64());
++
++        // Subsequent clean read-only syncs compare against `base` rather than re-reading `copy`.
++        // Verify by modifying a byte in `pages` and checking only the diff is written to `copy`.
++        pages[WORDS - 1] ^= 0x00ff;
++        pages[WORDS] ^= 0xff00;
++        assert_eq!(copied.copy_in(both()).0, 2);
++        assert_eq!(copied.copy_in(both()).0, 0);
++        // SAFETY: `copied.copy` holds `2 * CHUNK` bytes.
++        assert_eq!(
++            unsafe { copied.copy.as_ptr().cast::<u64>().add(WORDS - 1).read() },
++            pages[WORDS - 1]
++        );
++        assert_eq!(
++            unsafe { copied.copy.as_ptr().cast::<u64>().add(WORDS).read() },
++            pages[WORDS]
++        );
++
++        // A later GPU write + merge_back uses the already-populated `base` seamlessly.
++        let mut writes = Ranges::EMPTY;
++        writes.add_chunks(1..2);
++        assert_eq!(copied.copy_in_use(both(), Some(&writes)).0, 0);
++        // SAFETY: simulate a GPU write to byte 0 of chunk 1 in `copied.copy`.
++        unsafe { copied.copy.as_ptr().add(CHUNK).write(0x7e) };
++        let (merged, scanned) = copied.merge_back(std::iter::once(1..2));
++        assert_eq!(merged, 1);
++        assert_eq!(scanned, CHUNK.to_u64());
++        assert_eq!(pages[WORDS].to_ne_bytes()[0], 0x7e);
++        Ok(())
++    }
+ }

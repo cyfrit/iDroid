@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_advanced_graphics">Đồ họa nâng cao</string>
+    <string name="settings_developer_diagnostics">Chẩn đoán nhà phát triển</string>
+    <string name="settings_help_button">Trợ giúp cho %1$s</string>
+    <string name="settings_mac_resolution_help">Giới hạn độ phân giải kết xuất macOS trên màn hình trong của thiết bị này trong khi vẫn giữ tỉ lệ khung hình. Màn hình ngoài và Desktop trên máy tính không bị ảnh hưởng. Giảm độ phân giải sẽ giảm tải GPU và bộ nhớ trên máy tính bảng màn hình cao hoặc GPU tầm trung. Thay đổi có hiệu lực ở lần khởi động macOS tiếp theo.</string>
+    <string name="settings_refresh_help">Tự động theo tần số quét mà Android cho phép. Giới hạn 60 Hz hoặc 30 Hz giúp tiết kiệm pin nhưng chuyển động có thể kém mượt hơn. Thay đổi có hiệu lực ở lần khởi động hệ thống khách tiếp theo.</string>
+    <string name="settings_turnip_help">Cài đặt này chỉ áp dụng khi iDroid dùng trình điều khiển đồ họa Turnip. Nếu thấy chấm đen hoặc hình ảnh bị lỗi, hãy chọn An toàn (Tắt UBWC) và khởi động lại hệ thống khách.</string>
+    <string name="settings_logs_help">Chạm Chia sẻ nhật ký để tạo tệp ZIP trên thiết bị và chọn nơi chia sẻ. Tệp có thể chứa thông tin thiết bị, tên tệp và báo cáo lỗi. Hãy kiểm tra thông tin cá nhân trước khi đăng công khai. Tệp ZIP có thể kèm 64 KiB cuối của nhật ký lần khởi động trước.</string>
+</resources>

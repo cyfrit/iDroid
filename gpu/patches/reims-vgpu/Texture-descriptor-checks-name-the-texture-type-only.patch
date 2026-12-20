@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hadobedo <34556645+hadobedo@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:23:04 -0500
+Subject: [PATCH] Texture descriptor checks name the texture type only for a
+ failed rule
+
+rgfxEndAtInvalidTextureDescriptor made the type's name (an NSString from
+a format) for every texture it checked, ahead of the rules that print
+it. Core Animation's render server makes textures each frame, and the
+name took about 2% of that thread's time on a OnePlus 12. It is made now
+only in the messages of the rules that failed.
+
+Upstream-Status: Pending
+Signed-off-by: hadobedo <34556645+hadobedo@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxTexture.mm | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index c0e57575c55cbda203ddfe4190b753f8dc825914..a74a80bc101997b9afa51b8ac9f81c9737230bfb 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -1062,7 +1062,6 @@ void rgfxEndAtInvalidTextureDescriptor(MTLTextureDescriptor *descriptor, id<MTLD
+ 		rgfxLogDeathLine(@"RGFX: texture type %llu ends the process, as Metal's creators do", ull(type));
+ 		abort();
+ 	}
+-	NSString *typeName = rgfxTextureTypeName(type);
+ 	const bool apple = rgfxAppleGPU(device);
+ 	const bool oneD = type == MTLTextureType1D || type == MTLTextureType1DArray;
+ 	const bool threeD = type == MTLTextureType3D;
+@@ -1149,15 +1148,15 @@ void rgfxEndAtInvalidTextureDescriptor(MTLTextureDescriptor *descriptor, id<MTLD
+ 	if (oneD && height != 1)
+ 		[rules appendFormat:@"MTLTextureDescriptor requests a height of %llu but the texture type "
+ 		                    @"%@ requires that height is 1\n",
+-		                    ull(height), typeName];
++		                    ull(height), rgfxTextureTypeName(type)];
+ 	if (!threeD && depth != 1)
+ 		[rules appendFormat:@"MTLTextureDescriptor requests a depth of %llu but the texture type "
+ 		                    @"%@ requires that depth is 1\n",
+-		                    ull(depth), typeName];
++		                    ull(depth), rgfxTextureTypeName(type)];
+ 	if (!arrayed && arrayLength != 1)
+ 		[rules appendFormat:@"MTLTextureDescriptor requests an arrayLength of %llu, but %@ "
+ 		                    @"requires that arrayLength is 1\n",
+-		                    ull(arrayLength), typeName];
++		                    ull(arrayLength), rgfxTextureTypeName(type)];
+ 	// A cube array's elements are six slices each: 341 of them fill the 2048.
+ 	const uint64_t maxElements = type == MTLTextureTypeCubeArray ? 341 : 2048;
+ 	if (arrayed && (arrayLength == 0 || arrayLength > maxElements))
+@@ -1167,7 +1166,7 @@ void rgfxEndAtInvalidTextureDescriptor(MTLTextureDescriptor *descriptor, id<MTLD
+ 	if (!multisample && oneD && levels != 1)
+ 		[rules appendFormat:@"MTLTextureDescriptor requests a mipmapLevelCount of %llu but the "
+ 		                    @"texture type %@ requires that mipmapLevelCount is 1\n",
+-		                    ull(levels), typeName];
++		                    ull(levels), rgfxTextureTypeName(type)];
+ 	else if (!multisample && subsampled && levels > 1)
+ 		[rules appendFormat:@"MTLTextureDescriptor requests %llu mipmap levels, but the "
+ 		                    @"MTLPixelFormat422 pixel format does not support mipmaps.\n",

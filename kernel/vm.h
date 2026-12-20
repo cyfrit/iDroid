@@ -40,6 +40,17 @@ inline bool range_in_guest(uint64_t a, uint64_t len) {
   return a >= kGuestLo && a <= hi && len <= hi - a;
 }
 
+// Validates BSD mprotect(addr, len) bounds against guest 16 KiB page granularity: XNU
+// rejects non-page-aligned start addresses and wrapping sizes with EINVAL, while rounding a
+// non-zero length on an aligned address up to kPage.
+inline bool mprotect_range(uint64_t addr, uint64_t size, uint64_t* len_out) {
+  if ((addr & (kPage - 1)) || size > UINT64_MAX - (kPage - 1)) return false;
+  uint64_t len = round_up(size);
+  if (!range_in_guest(addr, len)) return false;
+  *len_out = len;
+  return true;
+}
+
 // Reserves the whole range PROT_NONE. Called once, before anything else maps.
 void reserve_all();
 
@@ -49,6 +60,20 @@ void before_fork();
 void after_fork();
 
 struct Range { uint64_t lo, hi; };  // page-aligned [lo, hi)
+
+// Sub-page zero-fill tail [lo, hi) inside the final 16 KiB guest page of a private regular-file
+// mapping on hosts with a smaller page size (e.g. 4 KiB Linux). Returns {0, 0} when no tail
+// overlay is needed (file reaches or covers len, host_page >= kPage, or the file already extends
+// into the last host sub-page of its final guest page).
+inline Range private_file_tail(uint64_t in_file, uint64_t len, uint64_t host_page) {
+  if (in_file == 0 || in_file >= len || host_page == 0 || host_page >= kPage ||
+      (host_page & (host_page - 1)) != 0 || (kPage % host_page) != 0)
+    return {0, 0};
+  const uint64_t host_end = (in_file + host_page - 1) & ~(host_page - 1);
+  const uint64_t guest_end = round_up(in_file) < len ? round_up(in_file) : len;
+  if (host_end >= guest_end) return {0, 0};
+  return {host_end, guest_end};
+}
 // Drops every guest mapping except the sorted, non-overlapping `kept` ranges (inherited
 // read-only shared cache segments) and starts over.
 void reset_keeping(const Range* kept, int nkept);
@@ -62,12 +87,24 @@ void clear_ro_cache_dirty();
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
+// Whether addr's guest page is free, without the lock: for a signal handler (a fault), which
+// may have interrupted its holder. A page being mapped or released meanwhile reads either way.
+bool page_free_unlocked(uint64_t addr);
+// Whether a host SIGSEGV of si_code at addr is a protection failure (XNU's SIGBUS): a fault the
+// kernel raised (si_code above 0, ACCERR or MAPERR alike) on an allocated guest page. For a
+// signal handler, as page_free_unlocked.
+bool fault_is_protection(int si_code, uint64_t addr);
+// Atomically checks that page-aligned [addr, addr+round_up(len)) is free in the guest
+// range and marks it used under the allocator lock; false if invalid or any page is used.
+bool claim_if_free(uint64_t addr, uint64_t len);
 // Guest virtual bytes currently mapped (excluding the unused PROT_NONE reservation).
 uint64_t mapped_bytes();
 
 // Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
-// used and returns it; 0 if none. align is a power of two >= kPage.
-uint64_t allocate(uint64_t len, uint64_t hint = kAllocHint, uint64_t align = kPage);
+// used and returns it; 0 if none. align is a power of two >= kPage. heap: a heap-tagged
+// request (malloc's, CoreServices'), whose range [kHeapRangeLo, kHeapRangeHi) is; anything
+// else is placed there only when no other free range will do, whatever its hint.
+uint64_t allocate(uint64_t len, uint64_t hint = kAllocHint, uint64_t align = kPage, bool heap = false);
 
 // Returns a range to PROT_NONE reservation and marks it free.
 void release(uint64_t addr, uint64_t len);
@@ -75,6 +112,14 @@ void release(uint64_t addr, uint64_t len);
 // mach_vm_allocate / mach_vm_map of anonymous memory. *addr in/out; flags are VM_FLAGS_*
 // (ANYWHERE 0x1, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot);
+// As map_anon, but install an already populated, page-aligned host mapping
+// with protection prot in one move. The caller still owns it on failure.
+int map_staged(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot, void* staged);
+// Claim/validate the destination first, then prepare an independent host mapping.
+// An overwrite destination is untouched until preparation succeeds.
+using PrepareMapping = int (*)(void* context, void** staged);
+int map_prepared(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot,
+                 PrepareMapping prepare, void* context);
 int protect(uint64_t addr, uint64_t size, int prot);
 int deallocate(uint64_t addr, uint64_t size);
 
@@ -89,6 +134,12 @@ int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out,
 int reclaim_query(uint64_t* addr_out, uint64_t* size_out);
 int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out);
 void reset_reclaim_lock_after_fork();
+// Around the host's fork (proc.cpp fork_guest), after every other lock: make_shareable's
+// lock is held across it, so no child is forked with a range half moved into its memory
+// file (read-only, its writes held for good) and that lock taken by a thread it does not
+// have. Nothing that fork_guest holds is taken under it.
+void share_before_fork();
+void share_after_fork();
 
 // Writes n bytes over executable guest code and leaves the pages readable and executable.
 // In place where the host lets a mapping be writable and executable at once; else the
@@ -101,8 +152,9 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept = fa
 // Makes the private anonymous memory [addr, addr + len) memory that can be mapped a second
 // time (share_at): its bytes go into a memory file, which takes their place at the same
 // addresses with protection `prot`. Threads that write there meanwhile wait (their write
-// faults are held: write_held), so no write is lost. False if the host refuses.
-bool make_shareable(uint64_t addr, uint64_t len, int prot);
+// faults are held: write_held), so no write is lost. The caller can lend a fresh,
+// zero-filled file of size len so a later memory entry can reuse the same pages.
+bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd = -1);
 // Maps the shared memory at [src, src + len) (one host mapping) again at dst, over what is
 // there: the same pages at both. False if src is not shared memory.
 bool share_at(uint64_t src, uint64_t len, uint64_t dst);

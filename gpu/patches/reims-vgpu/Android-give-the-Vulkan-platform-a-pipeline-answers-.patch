@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DongGUAPeng0145 <126958811+DongGUAPeng0145@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:33:58 +0800
+Subject: [PATCH] Android: give the Vulkan platform a pipeline answers identity
+
+The graphics lane opens its persisted pipeline answers only when the
+platform answers an identity. The Vulkan platform's identity is the
+translator profile's fingerprint, the runtime's semantics, artifact
+format and runtime versions, and the Vulkan driver version.
+
+Upstream-Status: Inappropriate [iDroid's Android port]
+Signed-off-by: DongGUAPeng0145 <126958811+DongGUAPeng0145@users.noreply.github.com>
+---
+ .../src/rt_platform/device.rs                 | 23 +++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 1c8a4e667580b1aa91d49b1d470aab889920eeaa..6b5a706dd6b836ee33ce73ded6064054e57921bc 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -3928,6 +3928,29 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+         true
+     }
+ 
++    /// The runtime's answers to a pipeline create depend on its translation profile (the
++    /// fingerprint covers every profile field and the device policy, and the runtime keys its
++    /// own persisted artifacts on it), its semantics, artifact format and runtime versions, and
++    /// the Vulkan driver's version, which a profile may not reach. The runtime's commit is not
++    /// among them: a pin move that changes none of these keeps the answers. The answers file's
++    /// identity also hashes the library's build (`answers::library_build`: the executable's
++    /// path, inode and timestamps), so an upgrade that replaces the host binary starts from
++    /// none whatever these fields say.
++    fn pipeline_answers_identity(&self) -> Option<Vec<u8>> {
++        let mut out = Vec::with_capacity(48);
++        out.extend_from_slice(&self.rt.translator().profile().fingerprint());
++        out.extend_from_slice(&metal2vulkan::cache::SEMANTICS_VERSION.to_le_bytes());
++        out.extend_from_slice(&metal2vulkan::cache::ARTIFACT_FORMAT_VERSION.to_le_bytes());
++        out.extend_from_slice(&metal2vulkan::cache::RUNTIME_VERSION.to_le_bytes());
++        // SAFETY: the instance and physical device are rt's, read only, while the device lives.
++        let driver = unsafe {
++            let raw = self.rt.raw();
++            (raw.instance).get_physical_device_properties(raw.physical_device).driver_version
++        };
++        out.extend_from_slice(&driver.to_le_bytes());
++        Some(out)
++    }
++
+     /// [`buffer::of_desc`]'s: nil where Metal or rt refuses it, counted, the deallocator then
+     /// dropped unrun.
+     fn new_buffer(

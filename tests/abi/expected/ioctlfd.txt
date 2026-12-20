@@ -1,0 +1,13 @@
+TIOCPTYGRANT of a pty's master: r=0 errno=0
+a request of nobody's of a pty's master: r=-1 errno=25
+TIOCPTYGRANT of a file: r=-1 errno=25
+a request of nobody's of a file: r=-1 errno=25
+TIOCPTYGRANT of a pipe: r=-1 errno=25
+a request of nobody's of a pipe: r=-1 errno=25
+TIOCPTYGRANT of a directory opened with O_SYMLINK: r=-1 errno=25
+a request of nobody's of a directory opened with O_SYMLINK: r=-1 errno=25
+TIOCPTYGRANT of a closed descriptor: r=-1 errno=9
+a request of nobody's of a closed descriptor: r=-1 errno=9
+TIOCPTYGRANT of no descriptor: r=-1 errno=9
+a request of nobody's of no descriptor: r=-1 errno=9
+end: reached

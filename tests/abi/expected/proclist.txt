@@ -1,0 +1,24 @@
+all, length asked: 0 errno 0
+all, length is whole kinfo_procs: 1
+kinfo_proc size: 648
+child, lists its parent: 1
+all: errno 0
+all, at least the caller and its child: 1
+all, lists the caller: 1
+caller, p_comm is its name: 1
+caller, e_ppid is its parent: 1
+caller, e_pgid: 1
+caller, uid: 1
+caller, ruid: 1
+caller, p_stat: 2
+all, lists the child: 1
+child, e_ppid is the caller: 1
+uid: errno 0 lists the caller 1 and the child 1 all of the uid 1
+ruid: errno 0 lists the caller 1 and the child 1 all of the ruid 1
+pgrp: errno 0 lists the caller 1 the child 1 all of the group 1
+uid nobody has: errno 0 count 0
+all into one: -1 errno 12 length 0
+exited child, p_stat: 5
+all, lists the exited child: 1 stat 5
+all, lists it once reaped: 0
+end: reached

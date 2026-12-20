@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Phapoom Saksri <hello@mindhas403.dev>
+Date: Fri, 18 Dec 2026 20:20:27 +0700
+Subject: [PATCH] bundle: retain command buffer handlers via _Block_copy
+ without ObjC messaging
+
+Apple's _MTLCommandBuffer copies completion and scheduled handlers with
+_Block_copy and stores them in a plain list without messaging the block as
+an Objective-C object. For BLOCK_IS_GLOBAL literals, _Block_copy returns
+the pointer directly without reading block->isa.
+
+RgfxCmdBuffer is compiled with ARC and stored handlers in NSMutableArray,
+so callers that pass a synthetic global block with isa == NULL (such as
+Veldrid's MtlGraphicsDevice on iOS, used by osu!lazer and forks) crashed
+with SIGSEGV at address 0x20 inside the ARC parameter retain prologue of
+-[RgfxCmdBuffer addCompletedHandler:].
+
+Accept the handler parameter as __unsafe_unretained and store copied
+pointers in std::vector<void *> using _Block_copy / _Block_release,
+invoking them through an __unsafe_unretained bridge cast.
+
+Upstream-Status: Pending
+Signed-off-by: Phapoom Saksri <hello@mindhas403.dev>
+---
+ guest/bundle/src/RgfxCommandObjects.mm | 51 ++++++++++++++++++--------
+ 1 file changed, 36 insertions(+), 15 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 3cd89a1f85e08333b6f2ddc07e0e71243ad1040b..7e8a162144392879377059289ee197e84d69cb21 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -74,6 +74,7 @@
+ #import "RgfxUnsupported.h"
+ #import "RgfxUploads.h"
+ 
++#include <Block.h>
+ #include <algorithm>
+ #include <atomic>
+ #include <cstring>
+@@ -1975,8 +1976,12 @@ @implementation RgfxCmdBuffer {
+ 	// The handlers, added until the commit, which `_handlersLock` orders them against: once
+ 	// committed, the lists are only read, by the thread that delivers.
+ 	std::mutex _handlersLock;
+-	NSMutableArray *_completedHandlers;
+-	NSMutableArray *_scheduledHandlers;
++	// Stored as raw Block_copy'd pointers rather than NSMutableArray so ARC/ObjC
++	// messaging never dereferences block->isa (e.g. Veldrid on iOS passes a
++	// BLOCK_IS_GLOBAL literal with isa == NULL, which Apple's _MTLCommandBuffer
++	// accepts via _Block_copy).
++	std::vector<void *> _completedHandlers;
++	std::vector<void *> _scheduledHandlers;
+ 	// The queue's completion-ring reader, taken at commit; null when the queue has none
+ 	// (a unit test driving the queue without one), in which case the buffer holds its
+ 	// seqno. `_readerHold` keeps a reader the queue owns alive while the buffer is in
+@@ -2136,8 +2141,6 @@ + (instancetype)commandBufferForQueue:(RgfxCommandQueue *)queue
+ 		cb->_status.store(MTLCommandBufferStatusNotEnqueued);
+ 		cb->_attachmentTransferFailed.store(false);
+ 		cb->_unsupportedViewportTransform.store(false);
+-		cb->_completedHandlers = [NSMutableArray array];
+-		cb->_scheduledHandlers = [NSMutableArray array];
+ 		cb->_completedWaiters = [NSMutableArray array];
+ 		cb->_scheduledWaiters = [NSMutableArray array];
+ 		cb->_stageTimes[kRgfxStageCreation].store(mach_absolute_time());
+@@ -2183,6 +2186,12 @@ - (void)dealloc
+ 		_bodyPool->giveBack(_body);
+ 		_bodyPool = nullptr;
+ 	}
++	for (void *raw : _completedHandlers)
++		_Block_release(raw);
++	_completedHandlers.clear();
++	for (void *raw : _scheduledHandlers)
++		_Block_release(raw);
++	_scheduledHandlers.clear();
+ 	delete _encoder;
+ }
+ 
+@@ -2526,16 +2535,16 @@ - (void)commit
+ 	// can be added after the commit, so the lists are final here.
+ 	{
+ 		std::lock_guard<std::mutex> hold(_handlersLock);
+-		_deliversWhereSeen = _completedHandlers.count == 0 && _scheduledHandlers.count == 0 &&
++		_deliversWhereSeen = _completedHandlers.empty() && _scheduledHandlers.empty() &&
+ 		                     (_surfaceWrites.empty() || rgfxIOSurfaceWritesInPlace(_surfaceWrites)) &&
+ 		                     _shadowWrites.empty();
+ 		// With no scheduled handler, its scheduling flips its status and lets its waiters go,
+ 		// and runs nothing of the app's: it runs where it is seen too, whatever its completion
+ 		// runs, so a buffer with only a completed handler pays the completion queue's wake once.
+-		_schedulesWhereSeen = _scheduledHandlers.count == 0;
++		_schedulesWhereSeen = _scheduledHandlers.empty();
+ 		// On a quiet queue, one whose scheduling runs something of the app's asks the host to
+ 		// raise its CB_SCHEDULED (RGFX_OP_SCHEDULED_WANTED).
+-		_wantsScheduled = _scheduledHandlers.count != 0 || _scheduledWaiters.count != 0;
++		_wantsScheduled = !_scheduledHandlers.empty() || _scheduledWaiters.count != 0;
+ 	}
+ 	// Committed before the host can see it, so a completion never finds an older status.
+ 	_status.store(MTLCommandBufferStatusCommitted);
+@@ -3276,10 +3285,14 @@ - (void)rgfxDeliverCompletion:(const RgfxCbComplete *)msg
+ 	}
+ 	[self rgfxNoteStage:kRgfxStageCompletionHandlerEnqueue];
+ 	[self rgfxNoteStage:kRgfxStageCompletionHandlerExecution];
+-	for (MTLCommandBufferHandler block in _completedHandlers) {
++	std::vector<void *> completed;
++	completed.swap(_completedHandlers);
++	for (void *raw : completed) {
++		__unsafe_unretained MTLCommandBufferHandler block =
++		    (__bridge MTLCommandBufferHandler)raw;
+ 		block(self);
++		_Block_release(raw);
+ 	}
+-	[_completedHandlers removeAllObjects];
+ 	// What it kept goes after its handlers, which may still name it, and before its waiters
+ 	// wake, as Metal's buffer lets its retained references go; the blocks
+ 	// __waitUntilCompletedAsync: was given run between the two, as Metal's do. The destroys
+@@ -3319,10 +3332,14 @@ - (void)rgfxReachScheduled
+ 	MTLCommandBufferStatus committed = MTLCommandBufferStatusCommitted;
+ 	_status.compare_exchange_strong(committed, MTLCommandBufferStatusScheduled);
+ 	[self rgfxNoteStage:kRgfxStageSubmitToHW];
+-	for (MTLCommandBufferHandler block in _scheduledHandlers) {
++	std::vector<void *> scheduled;
++	scheduled.swap(_scheduledHandlers);
++	for (void *raw : scheduled) {
++		__unsafe_unretained MTLCommandBufferHandler block =
++		    (__bridge MTLCommandBufferHandler)raw;
+ 		block(self);
++		_Block_release(raw);
+ 	}
+-	[_scheduledHandlers removeAllObjects];
+ 	[self rgfxRunWaiters:_scheduledWaiters done:&_scheduledWaitersDone];
+ 	_scheduledRan.store(true);
+ 	if (_scheduled != nil && !_scheduledLeft.exchange(true))
+@@ -3377,7 +3394,7 @@ - (BOOL)rgfxFinished
+ // (rgfxDeliverCompletion:). A handler added after the commit, before or after the buffer
+ // completes, ends the process with Metal's words, as Metal does on the M3 Max, an AMD 5300M and
+ // an Intel 630: so does presentDrawable: after the commit, which adds a scheduled handler.
+-- (void)addCompletedHandler:(MTLCommandBufferHandler)block
++- (void)addCompletedHandler:(__unsafe_unretained MTLCommandBufferHandler)block
+ {
+ 	if (block == nil)
+ 		return;
+@@ -3385,10 +3402,12 @@ - (void)addCompletedHandler:(MTLCommandBufferHandler)block
+ 	if (_committed)
+ 		RgfxMetalAssertionFailed("-[_MTLCommandBuffer addCompletedHandler:]",
+ 		                         @"Completed handler provided after commit call");
+-	[_completedHandlers addObject:[block copy]];
++	void *copied = _Block_copy((__bridge const void *)block);
++	if (copied != nullptr)
++		_completedHandlers.push_back(copied);
+ }
+ 
+-- (void)addScheduledHandler:(MTLCommandBufferHandler)block
++- (void)addScheduledHandler:(__unsafe_unretained MTLCommandBufferHandler)block
+ {
+ 	if (block == nil)
+ 		return;
+@@ -3396,7 +3415,9 @@ - (void)addScheduledHandler:(MTLCommandBufferHandler)block
+ 	if (_committed)
+ 		RgfxMetalAssertionFailed("-[_MTLCommandBuffer addScheduledHandler:]",
+ 		                         @"Scheduled handler provided after commit call");
+-	[_scheduledHandlers addObject:[block copy]];
++	void *copied = _Block_copy((__bridge const void *)block);
++	if (copied != nullptr)
++		_scheduledHandlers.push_back(copied);
+ }
+ 
+ // The command-buffer SPI SkyLight's compositor and VideoToolbox call: commits, then waits until

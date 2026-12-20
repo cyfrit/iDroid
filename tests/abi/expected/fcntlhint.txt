@@ -1,0 +1,37 @@
+F_NOCACHE of a file: r=0 errno=0
+F_RDAHEAD of a file: r=0 errno=0
+F_FULLFSYNC of a file: r=0 errno=0
+F_BARRIERFSYNC of a file: r=0 errno=0
+F_RDADVISE of a file: r=0 errno=0
+F_SPECULATIVE_READ of a file: r=0 errno=0
+F_NOCACHE of a directory: r=0 errno=0
+F_RDAHEAD of a directory: r=0 errno=0
+F_FULLFSYNC of a directory: r=0 errno=0
+F_BARRIERFSYNC of a directory: r=0 errno=0
+F_RDADVISE of a directory: r=-1 errno=22
+F_SPECULATIVE_READ of a directory: r=-1 errno=22
+F_NOCACHE of a named pipe: r=0 errno=0
+F_RDAHEAD of a named pipe: r=0 errno=0
+F_FULLFSYNC of a named pipe: r=0 errno=0
+F_BARRIERFSYNC of a named pipe: r=0 errno=0
+F_RDADVISE of a named pipe: r=0 errno=0
+F_SPECULATIVE_READ of a named pipe: r=0 errno=0
+F_NOCACHE of a pipe: r=-1 errno=9
+F_RDAHEAD of a pipe: r=-1 errno=9
+F_FULLFSYNC of a pipe: r=-1 errno=9
+F_BARRIERFSYNC of a pipe: r=-1 errno=9
+F_RDADVISE of a pipe: r=-1 errno=9
+F_SPECULATIVE_READ of a pipe: r=-1 errno=9
+F_NOCACHE of a socket: r=-1 errno=9
+F_RDAHEAD of a socket: r=-1 errno=9
+F_FULLFSYNC of a socket: r=-1 errno=9
+F_BARRIERFSYNC of a socket: r=-1 errno=9
+F_RDADVISE of a socket: r=-1 errno=9
+F_SPECULATIVE_READ of a socket: r=-1 errno=9
+F_NOCACHE of a closed descriptor: r=-1 errno=9
+F_RDAHEAD of a closed descriptor: r=-1 errno=9
+F_FULLFSYNC of a closed descriptor: r=-1 errno=9
+F_BARRIERFSYNC of a closed descriptor: r=-1 errno=9
+F_RDADVISE of a closed descriptor: r=-1 errno=9
+F_SPECULATIVE_READ of a closed descriptor: r=-1 errno=9
+end: reached

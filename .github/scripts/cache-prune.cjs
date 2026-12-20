@@ -112,20 +112,28 @@ function formatMiB(bytes) {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-function renderSummary({ beforeCount, beforeBytes, deletedCount, deletedBytes, failedCount, dryRun, stats }) {
+function renderSummary({
+    beforeCount, beforeBytes, deletedCount, deletedBytes, failedCount, dryRun, stats,
+    alreadyGoneCount = 0, alreadyGoneBytes = 0,
+}) {
     const lines = [
         `### Actions cache prune${dryRun ? ' (dry run)' : ''}`,
         '',
         `- Before: **${beforeCount}** caches (**${formatMiB(beforeBytes)}**)`,
         `- ${dryRun ? 'Would delete' : 'Deleted'}: **${deletedCount}** caches (**${formatMiB(deletedBytes)}**)`
             + (failedCount ? ` (${failedCount} failed)` : ''),
-        `- After: **${beforeCount - deletedCount}** caches (**${formatMiB(beforeBytes - deletedBytes)}**)`,
-        '',
-        '| Group | Total | Kept | Deleted | Reclaimed |',
-        '| --- | ---: | ---: | ---: | ---: |',
     ];
+    if (alreadyGoneCount) {
+        lines.push(`- Already gone: **${alreadyGoneCount}** caches (**${formatMiB(alreadyGoneBytes)}**)`);
+    }
+    lines.push(
+        `- After: **${beforeCount - deletedCount - alreadyGoneCount}** caches (**${formatMiB(beforeBytes - deletedBytes - alreadyGoneBytes)}**)`,
+        '',
+        '| Group | Total | Kept | Deleted | Already gone | Reclaimed |',
+        '| --- | ---: | ---: | ---: | ---: | ---: |',
+    );
     for (const [group, s] of Object.entries(stats).sort((a, b) => b[1].totalBytes - a[1].totalBytes)) {
-        lines.push(`| ${group} | ${s.totalEntries} (${formatMiB(s.totalBytes)}) | ${s.keptEntries} (${formatMiB(s.keptBytes)}) | ${s.deleteEntries} | ${formatMiB(s.deleteBytes)} |`);
+        lines.push(`| ${group} | ${s.totalEntries} (${formatMiB(s.totalBytes)}) | ${s.keptEntries} (${formatMiB(s.keptBytes)}) | ${s.deleteEntries} | ${s.alreadyGoneEntries ?? 0} | ${formatMiB(s.deleteBytes)} |`);
     }
     lines.push('');
     return lines.join('\n');
@@ -148,7 +156,9 @@ async function pruneCaches({ github, context, core, dryRun = false }) {
 
     const actualByGroup = new Map();
     for (const groupName of Object.keys(stats)) {
-        actualByGroup.set(groupName, { deletedEntries: 0, deletedBytes: 0 });
+        actualByGroup.set(groupName, {
+            deletedEntries: 0, deletedBytes: 0, alreadyGoneEntries: 0, alreadyGoneBytes: 0,
+        });
     }
 
     let deletedCount = 0;
@@ -180,6 +190,8 @@ async function pruneCaches({ github, context, core, dryRun = false }) {
             core.info(`deleted #${cache.id} (${group}, ${cache.ref}, ${formatMiB(size)}, ${reason}): ${cache.key}`);
         } catch (err) {
             if (err && err.status === 404) {
+                rec.alreadyGoneEntries += 1;
+                rec.alreadyGoneBytes += size;
                 core.info(`already gone #${cache.id} (${cache.key})`);
             } else {
                 failedCount += 1;
@@ -189,15 +201,20 @@ async function pruneCaches({ github, context, core, dryRun = false }) {
     }
 
     const finalStats = {};
+    let alreadyGoneCount = 0;
+    let alreadyGoneBytes = 0;
     for (const [groupName, s] of Object.entries(stats)) {
         const rec = actualByGroup.get(groupName);
+        alreadyGoneCount += rec.alreadyGoneEntries;
+        alreadyGoneBytes += rec.alreadyGoneBytes;
         finalStats[groupName] = {
             totalEntries: s.totalEntries,
             totalBytes: s.totalBytes,
             deleteEntries: rec.deletedEntries,
             deleteBytes: rec.deletedBytes,
-            keptEntries: s.totalEntries - rec.deletedEntries,
-            keptBytes: s.totalBytes - rec.deletedBytes,
+            alreadyGoneEntries: rec.alreadyGoneEntries,
+            keptEntries: s.totalEntries - rec.deletedEntries - rec.alreadyGoneEntries,
+            keptBytes: s.totalBytes - rec.deletedBytes - rec.alreadyGoneBytes,
         };
     }
 
@@ -209,6 +226,8 @@ async function pruneCaches({ github, context, core, dryRun = false }) {
         failedCount,
         dryRun,
         stats: finalStats,
+        alreadyGoneCount,
+        alreadyGoneBytes,
     });
     core.info(summary);
     if (process.env.GITHUB_STEP_SUMMARY) {

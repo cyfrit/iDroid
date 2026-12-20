@@ -3,6 +3,7 @@
 // proc_info: the queries about this process that libSystem, libdispatch and Foundation
 // make about themselves.
 #include <dirent.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -18,12 +19,15 @@
 #include "commpage.h"
 #include "darwin.h"
 #include "fileport.h"
+#include "gpu.h"
 #include "identity.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "maps_reader.h"
 #include "path.h"
 #include "trap.h"
+#include "tcp_endpoints.h"
 #include "proc.h"
 #include "vm.h"
 #include "wifi.h"
@@ -44,6 +48,39 @@ const char* exe_name(const char* path) {
 
 time_t g_start = time(nullptr);
 
+bool next_stat_tok(const char*& p, const char* e, const char** s_out, const char** e_out) {
+  while (p < e && (*p == ' ' || *p == '\t')) ++p;
+  if (p >= e || *p == '\n' || *p == '\r') return false;
+  *s_out = p;
+  while (p < e && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') ++p;
+  *e_out = p;
+  return true;
+}
+
+bool parse_u64_tok(const char* s, const char* e, uint64_t* out) {
+  if (s >= e) return false;
+  uint64_t v = 0;
+  for (; s < e; ++s) {
+    if (*s < '0' || *s > '9') return false;
+    v = v * 10 + static_cast<uint64_t>(*s - '0');
+  }
+  *out = v;
+  return true;
+}
+
+bool parse_i64_tok(const char* s, const char* e, int64_t* out) {
+  if (s >= e) return false;
+  bool neg = false;
+  if (*s == '-') {
+    neg = true;
+    ++s;
+  }
+  uint64_t v = 0;
+  if (!parse_u64_tok(s, e, &v)) return false;
+  *out = neg ? -static_cast<int64_t>(v) : static_cast<int64_t>(v);
+  return true;
+}
+
 }  // namespace
 
 // Darwin sys/proc_info.h, proc_taskinfo. Linux /proc/PID/stat fields 14,
@@ -55,18 +92,39 @@ void task_counters(int hp, uint8_t (&b)[96], bool want_vsize) {
   static const long page_size = sysconf(_SC_PAGESIZE);
   if (clk_tck <= 0 || page_size <= 0) return;
   char path[64], line[1024];
-  snprintf(path, sizeof path, "/proc/%d/stat", hp);
-  FILE* file = fopen(path, "re");
-  if (!file) return;
-  const char* end = fgets(line, sizeof line, file) ? strrchr(line, ')') : nullptr;
-  fclose(file);
+  path::format_proc_pid(path, sizeof path, hp, "/stat");
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  ssize_t nr = read(fd, line, sizeof line - 1);
+  close(fd);
+  if (nr <= 0) return;
+  line[nr] = '\0';
+  const char* end = strrchr(line, ')');
   if (!end) return;
-  unsigned long long user = 0, system = 0, size = 0, minor = 0, major = 0;
-  long long pages = 0;
+  uint64_t user = 0, system = 0, size = 0, minor = 0, major = 0;
+  int64_t pages = 0;
   int threads = 0;
-  if (sscanf(end + 1, " %*c %*d %*d %*d %*d %*d %*u %llu %*llu %llu %*llu %llu %llu"
-                      " %*lld %*lld %*ld %*ld %d %*ld %*llu %llu %lld",
-             &minor, &major, &user, &system, &threads, &size, &pages) != 7) return;
+  const char* p = end + 1;
+  const char* lim = line + nr;
+  for (int field = 3; field <= 24; ++field) {
+    const char *ts = nullptr, *te = nullptr;
+    if (!next_stat_tok(p, lim, &ts, &te)) return;
+    switch (field) {
+      case 10: if (!parse_u64_tok(ts, te, &minor)) return; break;
+      case 12: if (!parse_u64_tok(ts, te, &major)) return; break;
+      case 14: if (!parse_u64_tok(ts, te, &user)) return; break;
+      case 15: if (!parse_u64_tok(ts, te, &system)) return; break;
+      case 20: {
+        int64_t t = 0;
+        if (!parse_i64_tok(ts, te, &t)) return;
+        threads = static_cast<int>(t);
+        break;
+      }
+      case 23: if (!parse_u64_tok(ts, te, &size)) return; break;
+      case 24: if (!parse_i64_tok(ts, te, &pages)) return; break;
+      default: break;
+    }
+  }
   if (pages < 0) pages = 0;
   if (threads < 0) threads = 0;
   const uint64_t hz = static_cast<uint64_t>(clk_tck);
@@ -175,10 +233,31 @@ bool host_to_guest_path(const char* hpath, char* out, size_t cap) {
 bool is_hidden_fd(int32_t target, int32_t caller, int fd, int self_dir_fd = -1) {
   if (fd < 0 || fd == self_dir_fd || fd == kLogFd) return true;
   if (target == caller) {
-    return fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
+    return is_open_receiver(fd) || fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
+           gpu::is_host_pidfd(fd) ||
            kevent::is_internal_fd(fd) || net_is_internal_fd(fd) || wifi::is_internal_fd(fd);
   }
   return fd >= fileport::kPrivate;
+}
+
+// proc_pidinfo clients size their PROC_PIDLISTFDS buffer from pbi_nfiles.
+// Count only slots visible through that same query.
+uint32_t visible_fd_count(int32_t target, int32_t caller) {
+  if (!can_inspect(target, caller)) return 0;
+  int hp = proc::host_pid_of(target);
+  if (hp <= 0) return 0;
+  char pathbuf[64];
+  path::format_proc_pid(pathbuf, sizeof pathbuf, hp, "/fd");
+  DIR* dir = opendir(pathbuf);
+  if (!dir) return 0;
+  uint32_t count = 0;
+  int skip = target == caller ? dirfd(dir) : -1;
+  while (dirent* ent = readdir(dir)) {
+    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+    if (!is_hidden_fd(target, caller, atoi(ent->d_name), skip)) ++count;
+  }
+  closedir(dir);
+  return count;
 }
 
 }  // namespace
@@ -251,6 +330,10 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         memcpy(b, v, 48);
         strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
         strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
+        if (d::g_macos_ssv) {
+          uint32_t nfiles = visible_fd_count(pid, caller);
+          memcpy(b + 96, &nfiles, 4);
+        }
         uint32_t pgid = static_cast<uint32_t>(self);
         memcpy(b + 100, &pgid, 4);
         uint64_t start = static_cast<uint64_t>(g_start);
@@ -278,7 +361,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           int32_t bufsize = static_cast<int32_t>(cap);
           if (buf && bufsize < 0) return Sys::fail(d::ENOMEM_);
           char dirpath[64];
-          snprintf(dirpath, sizeof dirpath, "/proc/%d/fd", hp);
+          path::format_proc_pid(dirpath, sizeof dirpath, hp, "/fd");
           DIR* dir = opendir(dirpath);
           if (!dir) return Sys::ok(0);
           struct FdEnt { int32_t fd; uint32_t type; };
@@ -289,7 +372,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
             int fd = atoi(ent->d_name);
             if (is_hidden_fd(pid, caller, fd, self_dir_fd)) continue;
             char fpath[96];
-            snprintf(fpath, sizeof fpath, "/proc/%d/fd/%d", hp, fd);
+            path::format_proc_pid_fd(fpath, sizeof fpath, hp, fd);
             struct stat st{};
             if (stat(fpath, &st) != 0) continue;
             fds.push_back({fd, fd_type_of(st)});
@@ -358,51 +441,58 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           taskinfo(b);
           return copy_out(buf, cap, b, sizeof b);
         }
-        case 8: case 22: case 23: {  // PROC_PIDREGIONPATHINFO[2|3]: proc_regioninfo (96) + vnode_info_path (1176)
+        case 8: case 22: case 23: case 31: {  // PROC_PIDREGIONPATHINFO[2|3]: proc_regioninfo (96) + vnode_info_path (1176)
           // bsd/sys/proc_info.h: flavors 8/22 take a starting guest address in arg; flavor 23
           // searches mapped vnodes matching the guest filesystem identifier (dev_t) in arg.
+          // Flavor 31 (PROC_PIDREGIONPATH): like 22, but fills struct proc_regionpath.
           int hp = proc::host_pid_of(pid);
           if (hp <= 0) return Sys::fail(d::ESRCH_);
           if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
           uint64_t want = a[3];
           char mpath[64];
-          snprintf(mpath, sizeof mpath, "/proc/%d/maps", hp);
-          FILE* f = fopen(mpath, "re");
-          if (!f) return Sys::fail(d::ESRCH_);
-          char line[1024];
+          path::format_proc_pid(mpath, sizeof mpath, hp, "/maps");
+          int fd = open(mpath, O_RDONLY | O_CLOEXEC);
+          if (fd < 0) return Sys::fail(d::ESRCH_);
           uint8_t b[96 + 1176] = {};
           bool found = false;
-          while (fgets(line, sizeof line, f)) {
-            unsigned long long lo = 0, hi = 0, off = 0;
-            char perm[8] = {};
-            int consumed = 0;
-            if (sscanf(line, "%llx-%llx %7s %llx %*x:%*x %*u%n", &lo, &hi, perm, &off, &consumed) != 4) continue;
-            if (hi <= vm::kGuestLo || lo >= vm::guest_hi()) continue;
-            if (flavor != 23 && hi <= want) continue;
-            if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
-            const char* p = line + consumed;
+          const uint64_t glo = vm::kGuestLo, ghi = vm::guest_hi();
+          auto check_vma = [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared,
+                               const char* p) -> bool {
+            if (lo >= ghi) return false;
+            if (hi <= glo) return true;
+            if (flavor != 23 && hi <= want) return true;
+            if (prot == 0) return true;
             while (*p == ' ' || *p == '\t') ++p;
-            char fpath[512] = {};
+            char name[512] = {};
             if (*p == '/') {
               size_t len = strcspn(p, "\r\n");
-              if (len >= sizeof fpath) len = sizeof fpath - 1;
-              memcpy(fpath, p, len);
-              fpath[len] = 0;
+              if (len >= sizeof name) len = sizeof name - 1;
+              memcpy(name, p, len);
+              name[len] = 0;
             }
-            if (!fpath[0] && (flavor == 22 || flavor == 23)) continue;
+            const char* fpath = loader::cache_region_path(name, lo, hi, off);
+            if (!fpath[0] && (flavor == 22 || flavor == 23 || flavor == 31)) return true;
             struct stat st{};
             bool have_stat = fpath[0] && stat(fpath, &st) == 0;
             if (flavor == 23) {
-              if (!have_stat) continue;
+              if (!have_stat) return true;
               int32_t dev = volume_dev(fpath);
-              if (dev < 0 || static_cast<uint64_t>(static_cast<uint32_t>(dev)) != want) continue;
+              if (dev < 0 || static_cast<uint64_t>(static_cast<uint32_t>(dev)) != want) return true;
             }
-            uint32_t prot = (perm[0] == 'r' ? 1 : 0) | (perm[1] == 'w' ? 2 : 0) | (perm[2] == 'x' ? 4 : 0);
+            if (flavor == 31) {
+              uint64_t sz = hi - lo;
+              memcpy(b + 0, &lo, 8);
+              memcpy(b + 8, &sz, 8);
+              host_to_guest_path(fpath, reinterpret_cast<char*>(b + 16), 1024);
+              found = true;
+              return false;
+            }
+            uint32_t uprot = static_cast<uint32_t>(prot);
             uint32_t max_prot = 7, inh = 1;
-            uint32_t flags = perm[3] == 's' ? 1u : 0u;
+            uint32_t flags = shared ? 1u : 0u;
             uint64_t sz = hi - lo;
-            uint32_t share_mode = perm[3] == 's' ? 4u : 2u;
-            memcpy(b + 0, &prot, 4);
+            uint32_t share_mode = shared ? 4u : 2u;
+            memcpy(b + 0, &uprot, 4);
             memcpy(b + 4, &max_prot, 4);
             memcpy(b + 8, &inh, 4);
             memcpy(b + 12, &flags, 4);
@@ -419,10 +509,15 @@ Sys proc_info(Ctx&, const uint64_t* a) {
               host_to_guest_path(fpath, reinterpret_cast<char*>(b + 96 + 152), 1024);
             }
             found = true;
-            break;
-          }
-          fclose(f);
+            return false;
+          };
+          const uint64_t start = (flavor == 23) ? glo : (want > glo ? want : glo);
+          const uint64_t qflags =
+              (flavor == 22 || flavor == 23 || flavor == 31) ? PROCMAP_QUERY_FILE_BACKED_VMA : 0;
+          memobj::scan_maps_fd(fd, start, check_vma, qflags);
+          close(fd);
           if (!found) return Sys::fail(d::EINVAL_);
+          if (flavor == 31) return copy_out(buf, cap, b, 16 + 1024);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 9: {  // PROC_PIDVNODEPATHINFO: pvi_cdir (1176) + pvi_rdir (1176)
@@ -477,7 +572,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (is_hidden_fd(t, caller, fd))
         return Sys::fail(d::EBADF_);
       char fpath[96];
-      snprintf(fpath, sizeof fpath, "/proc/%d/fd/%d", hp, fd);
+      path::format_proc_pid_fd(fpath, sizeof fpath, hp, fd);
       struct stat st{};
       if (stat(fpath, &st) != 0) return Sys::fail(d::EBADF_);
       uint32_t actual_type = fd_type_of(st);
@@ -522,6 +617,26 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           slen = sizeof proto;
           if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &slen) != 0) proto = 0;
           if (kind == 1 && stype == SOCK_STREAM) kind = 2;  // SOCKINFO_TCP
+          if (proto == IPPROTO_TCP) tcp_endpoints::connected(fd);
+        }
+        tcp_endpoints::Tuple tcp{};
+        if (tcp_endpoints::lookup(st, tcp)) {
+          // bsd/sys/proc_info.h: socket_info.soi_proto.pri_tcp, with
+          // network-order ports and IPv4 in the last four bytes of in4in6_addr.
+          family = tcp.family == AF_INET ? 2 : 30;
+          stype = SOCK_STREAM;
+          proto = IPPROTO_TCP;
+          kind = 2;
+          uint8_t* ip = b + 24 + 240;
+          const int32_t foreign = tcp.remote_port, local = tcp.local_port;
+          memcpy(ip, &foreign, 4);
+          memcpy(ip + 4, &local, 4);
+          ip[24] = tcp.family == AF_INET ? 1 : 2;
+          memcpy(ip + 32, &tcp.remote, 16);
+          memcpy(ip + 48, &tcp.local, 16);
+          memcpy(b + 24 + 144, &handle, 8);  // soi_pcb
+          b[24 + 168] = tcp.state == 4 ? 2 : 0;  // SOI_S_ISCONNECTED
+          ip[80] = tcp.state;                    // tcpsi_state
         }
         memcpy(b + 24 + 152, &stype, 4);   // soi_type
         memcpy(b + 24 + 156, &proto, 4);   // soi_protocol

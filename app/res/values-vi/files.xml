@@ -1,0 +1,32 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Tệp của iOS trong ứng dụng Tệp của Android (IosFiles), và gửi tệp hai chiều (SendActivity, SendToAndroid). -->
+<resources>
+    <string name="files_root_files">Trên iPhone của tôi</string>
+    <string name="files_mac_downloads">Tệp tải về trên Mac</string>
+    <string name="files_mac_downloads_summary">Thư mục Downloads trong Finder</string>
+    <string name="mac_downloads_detail">Mở Downloads trong ứng dụng Tệp của Android để chuyển tệp giữa Android và Finder</string>
+    <string name="mac_downloads_help">Sau khi thiết lập macOS, mở danh sách vị trí trong ứng dụng Tệp của Android và chọn Tệp tải về trên Mac.</string>
+    <string name="mac_dmg">Giải nén ứng dụng từ DMG</string>
+    <string name="mac_dmg_detail">Chọn ảnh đĩa trong Downloads trên Mac. Ứng dụng sẽ được đặt trong thư mục mới cạnh tệp ảnh đĩa.</string>
+    <string name="mac_dmg_pick">Chọn ảnh đĩa để giải nén. Ứng dụng sẽ nằm trong Downloads cho đến khi bạn di chuyển hoặc mở trong Finder.</string>
+    <string name="mac_dmg_none">Lưu tệp .dmg vào Downloads trên Mac, hoặc chép vào Tệp tải về trên Mac trong ứng dụng Tệp của Android.</string>
+    <string name="mac_dmg_busy">Đang giải nén một ảnh đĩa khác. Vui lòng thử lại khi hoàn tất.</string>
+    <string name="mac_dmg_working">Đang giải nén ứng dụng từ %1$s…</string>
+    <string name="mac_dmg_done">Mở Downloads › %1$s trong Finder và nhấp đúp vào ứng dụng để mở.</string>
+    <string name="mac_dmg_exists">Downloads đã có “%1$s”. Hãy đổi tên ảnh đĩa hoặc di chuyển mục hiện có rồi thử lại.</string>
+    <string name="mac_dmg_no_apps">Không tìm thấy thư mục .app ở cấp cao nhất của ảnh đĩa này. Không hỗ trợ trình cài đặt dạng gói.</string>
+    <string name="mac_dmg_unsupported">Ảnh đĩa này hoặc một tệp bên trong không được hỗ trợ. Hãy chọn ảnh đĩa HFS+ hoặc APFS không mã hóa có thư mục .app ở cấp cao nhất.</string>
+    <string name="mac_dmg_space">Không đủ dung lượng lưu trữ để giải nén ứng dụng. Hãy giải phóng dung lượng trên Android rồi thử lại.</string>
+    <string name="mac_dmg_failed">Không thể giải nén ứng dụng. Kiểm tra xem tệp đã tải xong và ảnh đĩa còn nguyên vẹn không.</string>
+    <string name="files_root_files_summary">Bộ nhớ ứng dụng Tệp trên iOS</string>
+    <string name="files_root_mobile">Thư mục người dùng iOS</string>
+    <string name="files_root_mobile_summary">Toàn bộ dữ liệu người dùng iOS: hãy thận trọng khi chỉnh sửa</string>
+    <string name="send_target">Gửi sang iOS</string>
+    <string name="send_no_files_app">Hãy mở ứng dụng Tệp trên iOS một lần trước, rồi gửi lại.</string>
+    <string name="send_folder">Từ Android</string>
+    <plurals name="send_files_done">
+        <item quantity="other">%1$d / %2$d tệp trong Trên iPhone của tôi › Từ Android</item>
+    </plurals>
+    <string name="send_to_android_channel">Tệp từ iOS</string>
+    <string name="send_to_android_received">Đã nhận từ iOS (Download/iOS)</string>
+</resources>

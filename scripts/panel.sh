@@ -1,20 +1,17 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# tools/panel.py against the panel link of the device ANDROID_SERIAL names, forwarded to
-# another local port than the one tools/panel.py uses (27042): for a second device beside
-# the one that port belongs to. The app's system serves the link on TCP only with
-# `--panel-port 27042` in its files/ikernel.args (otherwise on its private socket alone).
-#   scripts/panel.sh shot out.png | tap X Y | swipe X0 Y0 X1 Y1 SECONDS | key home | wake | sleep S ...
-#   PANEL_PORT  the local port (27142)
+# tools/panel.py against the device ANDROID_SERIAL names, using a separate local port
+# for a second device. The app serves TCP with `--panel-port 27042` in files/ikernel.args.
+#   scripts/panel.sh shot out.png | tap X Y | swipe X0 Y0 X1 Y1 SECONDS | listen out.wav [seconds] ...
+#   PANEL_PORT  the local panel port (27142); listen uses the next port
 HERE=$(cd "$(dirname "$0")" && pwd)
 PORT=${PANEL_PORT:-27142}
-adb forward tcp:$PORT tcp:27042 > /dev/null
-exec python3 -c '
-import runpy, socket, sys
-port, script = int(sys.argv[1]), sys.argv[2]
-connect = socket.create_connection
-socket.create_connection = lambda a, *k, **kw: connect((a[0], port), *k, **kw)
-sys.argv = [script] + sys.argv[3:]
-runpy.run_path(script, run_name="__main__")
-' "$PORT" "$HERE/../tools/panel.py" "$@"
+offset=0
+if [[ ${1:-} == listen && $# -ge 2 ]]; then offset=1; fi
+if [[ ! $PORT =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT + offset > 65535 )); then
+    echo "Invalid PANEL_PORT for this command: $PORT" >&2
+    exit 1
+fi
+adb forward "tcp:$((10#$PORT + offset))" "tcp:$((27042 + offset))" >/dev/null || exit
+IDROID_PANEL_PORT=$PORT exec python3 "$HERE/../tools/panel.py" "$@"

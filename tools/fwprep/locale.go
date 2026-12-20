@@ -26,11 +26,13 @@ type localeSettings struct {
 	Locale    string   `json:"locale,omitempty"`
 	Languages []string `json:"languages,omitempty"`
 	Hour24    string   `json:"hour24,omitempty"` // "yes", "no", "": not said
-	Dark      string   `json:"dark,omitempty"`   // "yes", "no", "": not said
+	Dark      string   `json:"dark,omitempty"`   // "yes", "no", "auto": by the time of day, "": not said
 	// Accessibility, from Android's display and accessibility settings.
 	TextSize     string `json:"textsize,omitempty"`     // a UIContentSizeCategory name; "": not said
 	ReduceMotion string `json:"reducemotion,omitempty"` // "yes", "no", "": not said
 	BoldText     string `json:"boldtext,omitempty"`     // "yes", "no", "": not said
+	// Not Android's: "yes" while the boot draws on the CPU (Locales.java), "no" on the GPU.
+	ReduceTransparency string `json:"reducetransparency,omitempty"` // "yes", "no", "": not said
 	// Keyboards for Android's languages (input modes such as de_DE), added to iOS's.
 	Keyboards []string `json:"keyboards,omitempty"`
 }
@@ -69,7 +71,10 @@ func (s localeSettings) valid() error {
 	if s.TextSize != "" && !textSizes[s.TextSize] {
 		return fmt.Errorf("text size %q", s.TextSize)
 	}
-	for _, v := range []string{s.Hour24, s.Dark, s.ReduceMotion, s.BoldText} {
+	if s.Dark == "auto" {
+		s.Dark = "" // checked with the rest without its third value
+	}
+	for _, v := range []string{s.Hour24, s.Dark, s.ReduceMotion, s.BoldText, s.ReduceTransparency} {
 		if v != "" && v != "yes" && v != "no" {
 			return fmt.Errorf("%q is not yes or no", v)
 		}
@@ -148,14 +153,31 @@ func applyLocale(root string, want localeSettings) error {
 		}
 	}
 	if want.Dark != "" && want.Dark != last.Dark {
-		// UIKit's appearance setting (Settings > Display & Brightness): 1 light, 2 dark.
-		mode := 1
-		if want.Dark == "yes" {
+		// UIKit's appearance setting (Settings > Display & Brightness): 1 light, 2 dark,
+		// Automatic from 100 (the one last chosen kept as MostRecentAutomaticMode).
+		stylePath := filepath.Join(prefs, "com.apple.uikitservices.userInterfaceStyleMode.plist")
+		var mode any
+		switch want.Dark {
+		case "no":
+			mode = 1
+		case "yes":
 			mode = 2
+		default: // auto: an Automatic already there stays, with whatever schedule it has
+			style := map[string]any{}
+			if raw, err := os.ReadFile(stylePath); err == nil {
+				plist.Unmarshal(raw, &style) // one that cannot be read: mergePlist says so
+			}
+			if m, ok := style["UserInterfaceStyleMode"].(uint64); !ok || m == 1 || m == 2 {
+				mode = uint64(100)
+				if m, ok := style["MostRecentAutomaticMode"].(uint64); ok {
+					mode = m
+				}
+			}
 		}
-		if err := mergePlist(filepath.Join(prefs, "com.apple.uikitservices.userInterfaceStyleMode.plist"),
-			map[string]any{"UserInterfaceStyleMode": mode}); err != nil {
-			return err
+		if mode != nil {
+			if err := mergePlist(stylePath, map[string]any{"UserInterfaceStyleMode": mode}); err != nil {
+				return err
+			}
 		}
 	}
 	if want.TextSize != "" && want.TextSize != last.TextSize {
@@ -171,6 +193,13 @@ func applyLocale(root string, want localeSettings) error {
 	}
 	if want.BoldText != "" && want.BoldText != last.BoldText {
 		ax["EnhancedTextLegibilityEnabled"] = want.BoldText == "yes"
+	}
+	// Reduce Transparency (Settings > Accessibility > Display & Text Size), the key beside
+	// ReduceMotionEnabled in libAccessibility's. "no" is written only to undo a "yes" of
+	// this: off is iOS's default, and a first "no" would turn off one chosen in iOS.
+	if want.ReduceTransparency != "" && want.ReduceTransparency != last.ReduceTransparency &&
+		(want.ReduceTransparency == "yes" || last.ReduceTransparency == "yes") {
+		ax["EnhancedBackgroundContrastEnabled"] = want.ReduceTransparency == "yes"
 	}
 	if len(ax) > 0 {
 		if err := mergePlist(filepath.Join(prefs, "com.apple.Accessibility.plist"), ax); err != nil {
@@ -220,10 +249,11 @@ func localeCmd(args []string) error {
 	fl.StringVar(&s.Locale, "locale", "", "ICU locale, e.g. en_US")
 	langs := fl.String("languages", "", "BCP 47 languages, most wanted first, comma-separated")
 	fl.StringVar(&s.Hour24, "hour24", "", "yes or no: the clock's format; empty: leave it")
-	fl.StringVar(&s.Dark, "dark", "", "yes or no: dark appearance; empty: leave it")
+	fl.StringVar(&s.Dark, "dark", "", "yes, no or auto: dark appearance, or iOS's Automatic; empty: leave it")
 	fl.StringVar(&s.TextSize, "textsize", "", "UIContentSizeCategory name, e.g. UICTContentSizeCategoryXL; empty: leave it")
 	fl.StringVar(&s.ReduceMotion, "reducemotion", "", "yes or no: Reduce Motion; empty: leave it")
 	fl.StringVar(&s.BoldText, "boldtext", "", "yes or no: Bold Text; empty: leave it")
+	fl.StringVar(&s.ReduceTransparency, "reducetransparency", "", "yes or no: Reduce Transparency; empty: leave it")
 	kbs := fl.String("keyboards", "", "input modes to add to iOS's keyboards, e.g. en_US,de_DE")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
@@ -263,6 +293,9 @@ func stampAfter(last, want localeSettings) localeSettings {
 	}
 	if want.BoldText != "" {
 		next.BoldText = want.BoldText
+	}
+	if want.ReduceTransparency != "" {
+		next.ReduceTransparency = want.ReduceTransparency
 	}
 	if len(want.Keyboards) > 0 {
 		next.Keyboards = want.Keyboards

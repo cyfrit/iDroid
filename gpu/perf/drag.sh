@@ -26,9 +26,9 @@ if ! adb shell 'dumpsys activity activities | grep -a topResumedActivity' | grep
   echo "drag.sh: the panel is not in front; nothing sent" >&2
   exit 1
 fi
-bash "$P" wake sleep 1 swipe 0.5 0.995 0.5 0.35 0.2 sleep 2 key home sleep 1.5 > /dev/null 2>&1
+bash "$P" wake sleep 1 swipe 0.5 0.995 0.5 0.35 0.2 sleep 2 key home sleep 1.5 > /dev/null || exit $?
 if [ "${1:-home}" = settings ]; then
-  bash "$P" tap 0.615 0.69 sleep 3 > /dev/null 2>&1
+  bash "$P" tap 0.615 0.69 sleep 3 > /dev/null || exit $?
   SW='for i in 1 2 3 4; do swipe 610 1900 610 800 500; swipe 610 800 610 1900 500; done'
 elif [ "${1:-home}" = flick ]; then
   SW='for i in 1 2 3 4; do swipe 900 1328 300 1328 100; sleep 0.35; swipe 300 1328 900 1328 100; sleep 0.35; done'

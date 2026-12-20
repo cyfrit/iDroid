@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iwyxdxl <iwyxdxl@gmail.com>
+Date: Sat, 19 Dec 2026 01:59:18 +0800
+Subject: [PATCH] Runtime: keep queued index releases ahead of views
+
+The block-maker takes a release out of held before dropping the pool
+lock to check its wait. If that was the last entry and the reader
+retires during the check, a view released next can see an empty queue
+and go straight to the reaper before its index has been vacated.
+
+Remember the last entry while the one block-maker has it out. Clear
+the flag under the same lock when the entry goes back or the handoff
+finishes. Keep immediate index releases synchronous. Bump the runtime
+version for the changed release order.
+
+Use the existing test gates to retire a real texture read between the
+index and view releases. Both Mali-G925 and Adreno 750 bypassed the
+queue in three of three runs before this change. Both kept the view
+queued and drained the releases in twelve of twelve runs afterwards.
+
+Upstream-Status: Pending
+Signed-off-by: iwyxdxl <iwyxdxl@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs     |  17 ++-
+ .../src/tests/free_windows.rs                 | 124 +++++++++++++-----
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 4 files changed, 112 insertions(+), 32 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 3d9d7db17c95a50797f3d0e2631200cc19abe2ef..9f225d7d69b28e24fb6c682ccb4042f32b5cd2c0 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1369,6 +1369,9 @@ struct State {
+     /// place in the commit order its mark was noted at ([`Mark`]), in the order of those, for the
+     /// block-maker thread to hand to the reaper ([`Pool::release`]).
+     held: VecDeque<((Free, u64), Wait)>,
++    /// The block-maker took the last release out of [`held`](Self::held) to check its wait.
++    /// Until it puts it back or finishes handing it on, a later object must still queue.
++    handing_off_release: bool,
+     /// Per class, the block-maker thread could not make the last allocation it tried. It tries
+     /// again after the class's next take or give-back.
+     failed: [bool; 2],
+@@ -1600,6 +1603,7 @@ impl Pool {
+                 owned: VecDeque::new(),
+                 loose: VecDeque::new(),
+                 held: VecDeque::new(),
++                handing_off_release: false,
+                 failed: [false, false],
+                 limited: [None, None],
+                 freed_at: [0, 0],
+@@ -1910,7 +1914,7 @@ impl Pool {
+             return crate::reaper::free(core, object);
+         }
+         let mut state = self.lock();
+-        if now && state.held.is_empty() {
++        if now && state.held.is_empty() && !state.handing_off_release {
+             drop(state);
+             return core.reaper.give(Job::Free(object));
+         }
+@@ -3262,6 +3266,7 @@ pub(crate) fn run(core: Arc<Core>) {
+                 }
+                 core.counters.fall(Gauge::ReleasesWaiting);
+                 state = pool.lock();
++                state.handing_off_release = false;
+                 break 'given true;
+             }
+             let own;
+@@ -3470,6 +3475,10 @@ fn ripe<'a, T>(
+         state.set_behind(&core.counters, slot, 0);
+         return (state, None);
+     };
++    let last = slot == HELD && state.held.is_empty();
++    if last {
++        state.handing_off_release = true;
++    }
+     let free = (slot == OWNED).then(|| state.free_begin(&core.pool.counters));
+     core.pool.awaiting.store(true, Ordering::SeqCst);
+     drop(state);
+@@ -3489,6 +3498,9 @@ fn ripe<'a, T>(
+     if slot == HELD && items.front().is_some_and(before) {
+         let at = items.partition_point(before);
+         items.insert(at, (item, wait));
++        if last {
++            state.handing_off_release = false;
++        }
+         return (state, None);
+     }
+     if over {
+@@ -3501,6 +3513,9 @@ fn ripe<'a, T>(
+         state.free_end(&core.pool.counters, id);
+         core.pool.changed.notify_all();
+     }
++    if last {
++        state.handing_off_release = false;
++    }
+     let unsubmitted = matches!(wait, Wait::Commits(_));
+     queue(&mut state).push_front((item, wait));
+     let behind = match unsubmitted {
+diff --git a/crates/metal2vulkan-runtime/src/tests/free_windows.rs b/crates/metal2vulkan-runtime/src/tests/free_windows.rs
+index 6b5cb485155dc2bf7b3f757591789a6af1425f37..1cb2bfb7c2e1bf75ebd6d598c0c9f84789eed78e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/free_windows.rs
++++ b/crates/metal2vulkan-runtime/src/tests/free_windows.rs
+@@ -24,6 +24,8 @@
+ //!   and then releases the image: the image's release waits in the queue for that command buffer.
+ //! - (d) A last image holder gives back an older mark while the maker checks a later
+ //!   release. The image's long block is reusable before the later work can run.
++//! - (e) A texture view's last reader retires while the block-maker thread has taken the
++//!   index out of the queue. The views still have to follow the index.
+ //!
+ //! `llvm-as` assembles the fixtures; without it the tests skip visibly.
+ 
+@@ -34,7 +36,7 @@ use crate::tests::command::on_device::{each_device, finished, shared_event, with
+ use crate::tests::labels::Label;
+ use crate::{
+     AllocationId, CommandBuffer, CommandQueue, ComputePipelineState, Device, IndexClass,
+-    MemoryClass, PixelFormat, SharedEvent, TextureDescriptor, TextureType, TextureUsage,
++    MemoryClass, PixelFormat, SharedEvent, Texture, TextureDescriptor, TextureType, TextureUsage,
+ };
+ use std::sync::mpsc;
+ use std::thread;
+@@ -285,38 +287,10 @@ fn every_device_keeps_an_image_whose_views_mark_crossed_a_commit_under_reaching_
+         let read = state(name, &device, &library, "ab_read");
+         let pool = &device.core().pool;
+         settle(&device);
+-        let _grant = (device.grant_indices(IndexClass::Texture, 1, 2))
+-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+-        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA32Float, 1, 1);
+-        d.usage = TextureUsage::SHADER_READ;
+-        let texture =
+-            (device.new_texture(&d, Some(1))).unwrap_or_else(|error| panic!("{name}: {error}"));
+-        let view = (texture.new_texture_view(
+-            PixelFormat::RGBA32Float,
+-            TextureType::Type2D,
+-            0..1,
+-            0..1,
+-            Some(2),
+-        ))
+-        .unwrap_or_else(|error| panic!("{name}: a view: {error}"));
++        let (texture, view, queue) = texture_and_view(name, &device);
+         let id = texture.gpu_resource_id().to_bits();
+-        let queue = device.new_command_queue(1).expect("a queue");
+-        // Carries and retires what the textures' making left in flight.
+-        let carry = queue.command_buffer().expect("a command buffer");
+-        carry.commit().expect("a commit");
+-        finished(name, &carry);
+-        assert_eq!(
+-            (pool.unbound_in_flight(), pool.releases_queued()),
+-            (0, 0),
+-            "{name}: command buffers in flight that reach past what they keep, releases waiting"
+-        );
+         let event = shared_event(&device);
+         let _abandon = Abandon(&queue);
+-        let channel = || {
+-            let (arrived, at) = mpsc::channel::<()>();
+-            let (go, gate) = mpsc::channel::<()>();
+-            ((arrived, gate), at, go)
+-        };
+         let wait = |at: &mpsc::Receiver<()>, what: &str| {
+             (at.recv_timeout(PATIENCE)).unwrap_or_else(|_| panic!("{name}: {what} at its gate"))
+         };
+@@ -455,3 +429,93 @@ fn every_device_returns_a_late_image_before_a_later_commit_finishes() {
+         assert_eq!(device.loss(), None, "{name}: the device");
+     });
+ }
++
++#[test]
++fn every_device_releases_views_after_the_index_taken_from_the_queue() {
++    let Some(library) = library("ab_tier2") else {
++        return;
++    };
++    each_device(Label::FreeWindowViews, |name, _, device| {
++        let read = state(name, &device, &library, "ab_read");
++        let pool = &device.core().pool;
++        settle(&device);
++        let (_texture, view, queue) = texture_and_view(name, &device);
++        let event = shared_event(&device);
++        let _abandon = Abandon(&queue);
++        let cb = queue.command_buffer().expect("a command buffer");
++        cb.encode_wait_for_event(event.as_event(), 1)
++            .expect("a wait");
++        let _out =
++            read_texture_through(name, &device, &read, &cb, view.gpu_resource_id().to_bits());
++        cb.commit().expect("a commit");
++        assert_eq!(pool.unbound_in_flight(), 1);
++
++        let (gate, at_held, held) = channel();
++        pool.gate_held(gate);
++        let (gate, at_views, views) = channel();
++        pool.gate_release(|object| matches!(object, Free::Views(_)), gate);
++        thread::scope(|scope| {
++            let releasing = scope.spawn(move || drop(view));
++            at_held
++                .recv_timeout(PATIENCE)
++                .expect("index out of the queue");
++            at_views
++                .recv_timeout(PATIENCE)
++                .expect("views about to be released");
++            assert_eq!(pool.releases_queued(), 0);
++            event.set_signaled_value(1);
++            finished(name, &cb);
++            assert_eq!(cb.error(), None);
++            assert!(pool.await_retired(Some(Instant::now() + PATIENCE)));
++            drop(views);
++            releasing.join().expect("the view's drop");
++        });
++        let queued = pool.releases_queued();
++        drop(held);
++        pool.await_pass();
++        assert_eq!(queued, 1, "{name}: the views bypassed their index");
++        assert_eq!(pool.releases_queued(), 0);
++        within("the view freed and only its parent left", || {
++            device.counters().gauges().textures == 1
++        });
++    });
++}
++
++fn texture_and_view(name: &str, device: &Device) -> (Texture, Texture, CommandQueue) {
++    let pool = &device.core().pool;
++    let _grant = (device.grant_indices(IndexClass::Texture, 1, 2))
++        .unwrap_or_else(|error| panic!("{name}: {error}"));
++    let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA32Float, 1, 1);
++    d.usage = TextureUsage::SHADER_READ;
++    let texture =
++        (device.new_texture(&d, Some(1))).unwrap_or_else(|error| panic!("{name}: {error}"));
++    let view = (texture.new_texture_view(
++        PixelFormat::RGBA32Float,
++        TextureType::Type2D,
++        0..1,
++        0..1,
++        Some(2),
++    ))
++    .unwrap_or_else(|error| panic!("{name}: a view: {error}"));
++    let queue = device.new_command_queue(1).expect("a queue");
++    // Carries and retires what the textures' making left in flight.
++    let carry = queue.command_buffer().expect("a command buffer");
++    carry.commit().expect("a commit");
++    finished(name, &carry);
++    assert_eq!(
++        (pool.unbound_in_flight(), pool.releases_queued()),
++        (0, 0),
++        "{name}: command buffers in flight that reach past what they keep, releases waiting"
++    );
++    (texture, view, queue)
++}
++
++fn channel() -> (
++    crate::memory::WindowGate,
++    mpsc::Receiver<()>,
++    mpsc::Sender<()>,
++) {
++    let (arrived, at) = mpsc::channel();
++    let (go, gate) = mpsc::channel();
++    ((arrived, gate), at, go)
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index c721a0b26a98151c7231490902da67cf8012ab0a..7566298dccd6a18f99e7f34f7a85aec6331f4943 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -528,6 +528,7 @@ labels! {
+     FreeWindowLateImage = "free_window_late_image",
+     FreeWindowMark = "free_window_mark",
+     FreeWindowTake = "free_window_take",
++    FreeWindowViews = "free_window_views",
+     FunctionTables = "function_tables",
+     HalfSimdReductions = "half_simd_reductions",
+     HandlerOrders = "handler_orders",
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f73a1bd5ffb31ccd1e86f45857c9aec467df8df8..d26d2bcf5924412a6e44380c6c30fa5247c37cad 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 637;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2638;
++pub const RUNTIME_VERSION: u32 = 2639;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

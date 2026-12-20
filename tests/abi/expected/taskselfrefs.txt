@@ -1,0 +1,26 @@
+at start: type kr=0 send 1, task_info 0
+mod_refs -1: 0
+after one: type kr=0 send 1, task_info 0
+mod_refs -1 until refused: 0x14
+after many: type kr=0 send 1, task_info 0
+deallocate: 0x14
+after deallocate: type kr=0 send 1, task_info 0
+task_self_trap names it: 1
+after task_self_trap: type kr=0 send 1, task_info 0
+spare reference, references: kr=0 1
+spare reference, move it in a descriptor: 0
+spare reference, after moving it in a descriptor: type kr=0 send 1, task_info 0
+spare reference, received: 0
+spare reference, received right is a send right: 1
+spare reference, received right is this task: 0
+spare reference, references again: kr=0 1
+spare reference, move it as the reply port: 0
+spare reference, after moving it as the reply port: type kr=0 send 1, task_info 0
+last reference, references: kr=0 1
+last reference, move it in a descriptor: 0x1000000a
+last reference, after moving it in a descriptor: type kr=0 send 1, task_info 0
+last reference, received: 0x10004003 send -1 task_info 0xffffffff
+last reference, references again: kr=0 1
+last reference, move it as the reply port: 0x10000009
+last reference, after moving it as the reply port: type kr=0 send 1, task_info 0
+end: reached

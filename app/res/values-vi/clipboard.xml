@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">Gửi văn bản sang iOS</string>
+    <string name="clip_get">Chép văn bản từ iOS</string>
+    <string name="clip_send_mac">Chép văn bản từ Android sang bộ nhớ tạm Mac</string>
+    <string name="clip_get_mac">Chép văn bản từ Mac sang bộ nhớ tạm Android</string>
+    <string name="clip_ok">Đã sao chép văn bản</string>
+    <string name="clip_failed">Không có văn bản hoặc bộ nhớ tạm không khả dụng</string>
+    <string name="clip_long">Văn bản vượt quá 4087 byte UTF-8</string>
+    <string name="clip_long_mac">Văn bản vượt quá 65.534 byte UTF-8</string>
+    <string name="clip_title">Bộ nhớ tạm</string>
+    <string name="clip_detail">Chuyển văn bản thuần qua iDroid Assistant</string>
+</resources>

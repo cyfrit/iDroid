@@ -1,0 +1,511 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iwyxdxl <iwyxdxl@gmail.com>
+Date: Sat, 19 Dec 2026 01:31:56 +0800
+Subject: [PATCH] Runtime: keep linear attachment backing within its rows
+
+A linear attachment can require more memory than the subresource
+layout reports. On Mali-G925 clearing one such attachment changed
+four sentinel bytes in another part of the buffer.
+
+Check both sizes when predicting and creating the image. For an
+explicit dma-buf layout count from the plane offset. If an optional
+resolve would cross the end of the rows, retry without the attachment
+usage and let the existing separate resolve image handle it. Ordinary
+sampled images can still use the buffer in place.
+
+Keep one resolve image and make an attachment view for each renderable
+format the plan admits. Test linear and sRGB resolves into the same
+buffer with a sentinel beyond its rows, as well as a nonzero plane offset.
+Bump RUNTIME_VERSION for the changed in-place decisions.
+
+Upstream-Status: Pending
+Signed-off-by: iwyxdxl <iwyxdxl@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/reaper.rs     |  10 +-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../metal2vulkan-runtime/src/tests/resolve.rs |  55 +++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 153 ++++++++++--------
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 5 files changed, 150 insertions(+), 71 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 4825d7ed19a8daad7af74113893d0444ef03352c..b8ef7797dfec95b165d8134f3d1a0a692329816a 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -105,11 +105,11 @@ pub(crate) enum Free {
+     LevelViews(Vec<vk::ImageView>),
+     /// A dropped swizzled target's fetch-tail element and unswizzled attachment-fetch view.
+     Fetched(u32, vk::ImageView),
+-    /// A dropped texture's resolve image (`crate::texture`'s `Resolved`), its attachment view
++    /// A dropped texture's resolve image (`crate::texture`'s `Resolved`), its attachment views
+     /// and its memory of `bytes`, freed as a texture's are; the resolve images gauges fall with
+     /// it.
+     Resolved {
+-        view: vk::ImageView,
++        views: Vec<(vk::Format, vk::ImageView)>,
+         image: vk::Image,
+         backing: Backing,
+         bytes: u64,
+@@ -346,7 +346,7 @@ pub(crate) fn free(core: &Core, object: Free) {
+             device.destroy_image_view(view, None);
+         },
+         Free::Resolved {
+-            view,
++            views,
+             image,
+             backing,
+             bytes,
+@@ -354,7 +354,9 @@ pub(crate) fn free(core: &Core, object: Free) {
+             // SAFETY: no pending work uses them: every command buffer whose pass resolved into
+             // the image held its texture until it retired.
+             unsafe {
+-                device.destroy_image_view(view, None);
++                for (_, view) in views {
++                    device.destroy_image_view(view, None);
++                }
+                 device.destroy_image(image, None);
+                 free_backing(core, backing);
+             }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index d6e70cfc3a256440e22247602c9b7eaf1db73fd4..2713af5c5429e556bc6f6591d6507077f8ede45f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -919,6 +919,7 @@ labels! {
+     ResolveColor = "resolve_color",
+     ResolveDepth = "resolve_depth",
+     ResolveOver = "resolve_over",
++    ResolveOverView = "resolve_over_view",
+     ResolvePlane = "resolve_plane",
+     ResolveUsage = "resolve_usage",
+     ResolveUsageWalk = "resolve_usage_walk",
+diff --git a/crates/metal2vulkan-runtime/src/tests/resolve.rs b/crates/metal2vulkan-runtime/src/tests/resolve.rs
+index c7063690fe749c76874378630910492039fcd3a6..52f9fd5ccba89ad5c745af9e3e92ec653732d426 100644
+--- a/crates/metal2vulkan-runtime/src/tests/resolve.rs
++++ b/crates/metal2vulkan-runtime/src/tests/resolve.rs
+@@ -1113,6 +1113,61 @@ mod on_device {
+         });
+     }
+ 
++    /// The attachment can require padding past the buffer rows even when the sampled
++    /// image fits. A separate resolve must use the view's format as a direct one does.
++    #[test]
++    fn every_device_resolves_into_an_srgb_view_over_a_linear_buffer() {
++        each_device(Label::ResolveOverView, |name, _, device| {
++            const SIZE: u32 = 600;
++            let format = PixelFormat::BGRA8Unorm;
++            let srgb = PixelFormat::BGRA8UnormSRGB;
++            let samples = four_of(name, &device, srgb, SIZE).expect("four samples");
++            let alignment = device
++                .minimum_linear_texture_alignment(format)
++                .expect("alignment");
++            let pitch = (u64::from(SIZE) * 4).next_multiple_of(alignment);
++            let len = u64::from(SIZE) * pitch;
++            let block = device
++                .take_block(MemoryClass::Shared, len + 256)
++                .expect("a block");
++            let buffer = device.new_buffer(block.id, 0, len, None).expect("a buffer");
++            let tail = device
++                .new_buffer(block.id, len, 256, None)
++                .expect("a sentinel");
++            let sentinel = tail.contents().expect("host bytes");
++            // SAFETY: no commands are using the buffer yet.
++            unsafe { sentinel.as_ptr().write_bytes(0xee, 256) };
++            let mut td = TextureDescriptor::new(TextureType::Type2D, format, SIZE, SIZE);
++            td.usage = TextureUsage::SHADER_READ;
++            let index = IndexClass::Texture.range().start;
++            device
++                .grant_indices(IndexClass::Texture, index, 2)
++                .expect("a grant");
++            let over = buffer
++                .new_texture(&td, Some(index), 0, pitch)
++                .expect("a texture");
++            let view = over
++                .new_texture_view(srgb, td.texture_type, 0..1, 0..1, Some(index + 1))
++                .expect("an sRGB view");
++            let linear = four_of(name, &device, format, SIZE).expect("four samples");
++            let mut first = pass(&linear, None);
++            first.color_attachments[0].store_action = StoreAction::MultisampleResolve;
++            first.color_attachments[0].resolve_texture = Some(over.clone());
++            let mut p = pass(&samples, None);
++            let c = &mut p.color_attachments[0];
++            c.clear_color = CLEAR;
++            c.store_action = StoreAction::MultisampleResolve;
++            c.resolve_texture = Some(view);
++            passes(name, &device, &[&first, &p]);
++            cleared(name, &read_at(&over, SIZE, 4, 0, 0));
++            // SAFETY: the command buffer has completed and the sentinel is still live.
++            assert_eq!(
++                unsafe { std::slice::from_raw_parts(sentinel.as_ptr(), 256) },
++                &[0xee; 256]
++            );
++        });
++    }
++
+     /// The module's resolve depth plane, read of a 3D resolve texture alone, as Metal with its
+     /// validation layer off reads it (probe `resolve_depth_planes.m` in the conformance crate):
+     /// a 4-sample `RGBA8Unorm` colour cleared to [`CLEAR`] beside a 4-sample `Depth32Float` depth
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index c82733e9aa197b2888b381eaf5716d9c0f5e5a10..bffb1de1803195357c9261feab154eafbb2378a3 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -889,20 +889,20 @@ struct Resolving {
+ }
+ 
+ /// The one-sample image a pass resolves into in place of a texture's linear image, and its
+-/// attachment view: made at the first pass that resolves into the texture, kept for every later
+-/// one, and freed with the texture. The resolve images gauges count it.
++/// attachment views, one per format a pass resolves into. The image and its views are made
++/// on first use and freed together with the texture. The resolve images gauges count it.
+ struct Resolved {
+     core: Arc<Core>,
+     image: vk::Image,
+     backing: Backing,
+     bytes: u64,
+-    view: vk::ImageView,
++    views: Vec<(vk::Format, vk::ImageView)>,
+ }
+ 
+ impl Drop for Resolved {
+     fn drop(&mut self) {
+         let free = Free::Resolved {
+-            view: self.view,
++            views: std::mem::take(&mut self.views),
+             image: self.image,
+             backing: self.backing,
+             bytes: self.bytes,
+@@ -2321,10 +2321,10 @@ impl Device {
+             (offset, bytes_per_row),
+             Some(laid),
+         );
+-        let fit = without_loop_where_unfit(&mut plan, |plan| {
++        let fit = fit_linear(&mut plan, over.bind, |plan, bind| {
+             // SAFETY: the device is live, and `plan` was checked against its image format query;
+             // the buffer's block is the device's.
+-            unsafe { in_place_fit(core, d, &shape, plan, over.bind) }
++            unsafe { in_place_fit(core, d, &shape, plan, bind) }
+         });
+         match fit {
+             Ok(()) => Ok(None),
+@@ -2460,9 +2460,6 @@ impl Device {
+         // explicit `DRM_FORMAT_MOD_LINEAR` image, the bytes from there its move home acquires.
+         let mut acquired = None;
+         let mut span = None;
+-        // In place, where its linear image takes the attachment usage for resolves, the bytes
+-        // from its first texel a resolve into it may reach (`render_reach`).
+-        let mut resolve_reach = None;
+         let (bind, mut block) = match source {
+             Source::Plain => (Bind::Pooled, None),
+             Source::Heap(block, heap, offset) => {
+@@ -2517,7 +2514,7 @@ impl Device {
+                 if let Bind::InPlace { handle: None, .. } = over.bind {
+                     first = vk::ImageLayout::PREINITIALIZED;
+                 }
+-                (acquired, resolve_reach, span) = (over.acquired, over.resolve_reach, over.span);
++                (acquired, span) = (over.acquired, over.span);
+                 let under = Under::Buffer {
+                     _buffer: buffer.clone(),
+                 };
+@@ -2526,7 +2523,7 @@ impl Device {
+         };
+         // Where the linear image with the feedback usage does not lie as the texture's bytes do,
+         // the one without it may: a draw then reads it through its shadow (`Plan::linear_loop`).
+-        let mut made = without_loop_where_unfit(&mut plan, |plan| {
++        let mut made = fit_linear(&mut plan, bind, |plan, bind| {
+             // SAFETY: the device is live, and `plan` was checked against its image format query
+             // (a retry's without the usages its query was asked with first); a heap's or a
+             // buffer's block is the device's, and the texture holds it.
+@@ -2577,21 +2574,7 @@ impl Device {
+         // there to the feedback layout and back where it took the feedback usage
+         // (`Plan::linear_loop`).
+         let laid_over = named.as_ref().is_some_and(|n| n.form == Form::InPlace);
+-        // A pass resolves into a linear image in place where its subresource lies within its
+-        // own rows and the buffer, as a resolve may write back any byte of it (Vulkan's
+-        // multisample resolve operations); else it takes no attachment use, and stays in place.
+-        let resolved = laid_over
+-            && resolve_reach.is_some_and(|reach| {
+-                let color = vk::ImageSubresource {
+-                    aspect_mask: vk::ImageAspectFlags::COLOR,
+-                    mip_level: 0,
+-                    array_layer: 0,
+-                };
+-                // SAFETY: the image is the device's, linear, of one level and layer of a colour
+-                // format.
+-                let layout = unsafe { core.device.get_image_subresource_layout(image, color) };
+-                in_reach(layout.size, Some(reach))
+-            });
++        let resolved = laid_over && plan.linear_resolves;
+         // A draw reads such an image through the feedback loop where it took the feedback usage,
+         // on a device with the loop; else through its shadow, where the device makes one for the
+         // linear image in place, as it does for the image of its own of a device without the loop
+@@ -4038,12 +4021,13 @@ pub(crate) fn linear_rounding(rows: &[(u64, u64)], texel: u64) -> Option<u64> {
+ /// `rows` (its height times its pitch) or the buffer's `rest` from it, the fewer. A store, a clear
+ /// or a resolve of an attachment may read and write back any byte of the subresource bound for it
+ /// (Vulkan's load and store operations), the bytes of its rows that are not texels among them, so
+-/// that subresource is to lie within the texture's own rows and the buffer.
++/// keep the entire backing within the rows too: an attachment can have trailing metadata
++/// beyond the subresource layout, in bytes the next texture owns.
+ pub(crate) fn render_reach(rows: u64, rest: u64) -> u64 {
+     rows.min(rest)
+ }
+ 
+-/// Whether a linear image whose subresource the device advertises as `size` bytes from its place
++/// Whether a linear image occupying `size` bytes from its first texel
+ /// lies in place within `reach`, a render target's ([`render_reach`]); a texture of any other
+ /// usage, `None`, writes its texels alone, and its subresource may end past them.
+ pub(crate) fn in_reach(size: u64, reach: Option<u64>) -> bool {
+@@ -5244,19 +5228,25 @@ fn linear_input_usage(usage: vk::ImageUsageFlags, inputs: bool) -> vk::ImageUsag
+     }
+ }
+ 
+-/// Makes `attempt` of `plan`, and where its linear image in place does not lie as the texture's
+-/// bytes do with the feedback usage (`Plan::linear_loop`) or, on a device without the loop, the
+-/// input attachment usage (`Plan::linear_inputs`), of the plan without it, as a draw then reads
+-/// the texture through its shadow, or a pass that attaches it takes the no inputs form.
+-fn without_loop_where_unfit<T>(
++/// Retry a linear image without optional attachment usages before copying. A resolve-only
++/// attachment can use a separate image (`Resolving`), leaving the original sampled in place.
++fn fit_linear<T>(
+     plan: &mut Plan,
+-    mut attempt: impl FnMut(&Plan) -> Result<T, Unmade>,
++    mut bind: Bind,
++    mut attempt: impl FnMut(&Plan, Bind) -> Result<T, Unmade>,
+ ) -> Result<T, Unmade> {
+-    let made = attempt(plan);
++    let mut made = attempt(plan, bind);
+     if matches!(made, Err(Unmade::Unfit(_))) && (plan.linear_loop || plan.linear_inputs) {
+         plan.linear_loop = false;
+         plan.linear_inputs = false;
+-        return attempt(plan);
++        made = attempt(plan, bind);
++    }
++    if matches!(made, Err(Unmade::Unfit(_))) && plan.linear_resolves {
++        plan.linear_resolves = false;
++        if let Bind::InPlace { reach, .. } = &mut bind {
++            *reach = None;
++        }
++        made = attempt(plan, bind);
+     }
+     made
+ }
+@@ -5328,7 +5318,7 @@ unsafe fn unfit(
+         && restore_limit.is_none_or(|limit| requirements.size <= limit);
+     if layout.offset != 0 || layout.row_pitch != bytes_per_row {
+         Some(OverCause::Pitch)
+-    } else if !in_reach(layout.size, reach) {
++    } else if !in_reach(layout.size.max(requirements.size), reach) {
+         Some(OverCause::RenderReach)
+     } else if !(base + at).is_multiple_of(requirements.alignment) {
+         Some(OverCause::Alignment)
+@@ -5456,7 +5446,7 @@ fn unfit_explicit_in_block(
+             .checked_add(requirements.size)
+             .is_some_and(|end| end <= block_len)
+         && restore_limit.is_none_or(|limit| requirements.size <= limit);
+-    if explicit_past_reach(laid, bind) {
++    if explicit_past_reach(laid, requirements, bind) {
+         Some(OverCause::RenderReach)
+     } else if !(base + at).is_multiple_of(requirements.alignment) {
+         Some(OverCause::Alignment)
+@@ -5523,11 +5513,17 @@ fn explicit_info<'a>(
+ /// Whether the explicit `DRM_FORMAT_MOD_LINEAR` image of `bind`, a render target's, has its plane,
+ /// as the device laid it (`laid`, [`explicit_image`]), end past its `reach` ([`in_reach`]): a
+ /// store, a clear or a resolve may write back any byte of it ([`OverCause::RenderReach`]).
+-fn explicit_past_reach(laid: &vk::SubresourceLayout, bind: Bind) -> bool {
++fn explicit_past_reach(
++    laid: &vk::SubresourceLayout,
++    requirements: &vk::MemoryRequirements,
++    bind: Bind,
++) -> bool {
+     let Bind::InPlace { reach, .. } = bind else {
+         return false;
+     };
+-    !in_reach(laid.size, reach)
++    // A dma-buf import binds at zero, with the plane starting at its offset in the import.
++    let backing = requirements.size.saturating_sub(laid.offset);
++    !in_reach(laid.size.max(backing), reach)
+ }
+ 
+ /// The count of live allocations a texture's own import of a dma-buf is held to: the device's
+@@ -5696,7 +5692,7 @@ unsafe fn explicit_fit(
+     let (image, laid) = unsafe { explicit_image(core, &info, bind) }?;
+     // SAFETY: the image is the device's.
+     let requirements = unsafe { device.get_image_memory_requirements(image) };
+-    let past = explicit_past_reach(&laid, bind);
++    let past = explicit_past_reach(&laid, &requirements, bind);
+     // SAFETY: nothing else holds the image, which is bound to nothing.
+     unsafe { device.destroy_image(image, None) };
+     let types = dma_buf_types(core, fd)?;
+@@ -5894,9 +5890,6 @@ struct OverBind {
+     /// Over an import (a dma-buf's one import, or host memory's), the import's buffer and the
+     /// image's offset in it: the range its move home keeps.
+     acquired: Option<(vk::Buffer, u64)>,
+-    /// Where its linear image takes the attachment usage for resolves, the bytes from its first
+-    /// texel a resolve into it may reach ([`render_reach`]).
+-    resolve_reach: Option<u64>,
+     /// Of an explicit `DRM_FORMAT_MOD_LINEAR` image ([`Laid::DmaBuf`]), which lies at the start
+     /// of an import of its own, the bytes of the import's buffer its move home acquires from its
+     /// place: its rows, within the buffer ([`render_reach`]); else its memory requirements' size.
+@@ -5947,12 +5940,12 @@ fn over_bind(
+             block_len: memory.len,
+             at: at + offset,
+             bytes_per_row,
+-            reach: (usage.contains(TextureUsage::RENDER_TARGET)).then_some(reach),
++            reach: (usage.contains(TextureUsage::RENDER_TARGET) || plan.linear_resolves)
++                .then_some(reach),
+             restore_limit,
+             explicit,
+         },
+         acquired,
+-        resolve_reach: plan.linear_resolves.then_some(reach),
+         span,
+     }
+ }
+@@ -6262,7 +6255,7 @@ impl Made {
+             ..
+         } = bind
+         {
+-            if laid.is_some_and(|laid| explicit_past_reach(&laid, bind)) {
++            if laid.is_some_and(|laid| explicit_past_reach(&laid, &requirements, bind)) {
+                 return Err(Unmade::Unfit(OverCause::RenderReach));
+             }
+             // SAFETY: the image is the device's, unbound, made for the dma-buf's handle; the
+@@ -8634,14 +8627,14 @@ pub(crate) trait TextureObject {
+     /// over a buffer of the runtime's own memory whose linear image takes none (its linear tiling
+     /// does not render its format, or its subresource reaches past its own rows or its buffer),
+     /// where its plan's optimal image does, resolves into its resolve image (`Resolved`, made at
+-    /// its first resolve), and so does a view of it of its format, with the copy the pass's end
++    /// its first resolve), as do its renderable views, with the copy the pass's end
+     /// makes of it into the buffer's bytes, a copy Metal does not make.
+     ///
+     /// Err: [`Gap::RenderPass`] of [`RenderPassKind::ResolveUsage`] for a texture whose image has
+     /// none and that has no resolve image: a depth or stencil texture made without `RenderTarget`
+     /// usage, a colour texture of a type but 2D, a 2D array, a cube or a cube array or whose format
+     /// the device's optimal image does not render, a texture in place over a dma-buf's import, and
+-    /// a view of another format of a texture in place whose linear image takes none;
++    /// a view whose format cannot render into the resolve image;
+     /// [`Refusal::AttachmentPlace`] past a texture over a buffer's one level and slice;
+     /// [`Error::Vulkan`] where its resolve image cannot be made; as [`attachment`] of no depth
+     /// plane for the rest, so a 3D texture is [`Gap::RenderPass`] of
+@@ -8672,10 +8665,14 @@ pub(crate) trait TextureObject {
+             return Err(gap());
+         };
+         let (d, shape, plan) = &resolving.made;
+-        // A view of the texture resolves into its parent's resolve image where it is of its
+-        // format: its one level and slice are the parent's.
+-        if object.format != plan.format {
+-            return Err(gap());
++        let format = object.format;
++        if format != plan.format {
++            let (_, optimal) = object.core.format_features(format);
++            if !plan.view_formats.contains(&format)
++                || !optimal.contains(vk::FormatFeatureFlags2::COLOR_ATTACHMENT)
++            {
++                return Err(gap());
++            }
+         }
+         let (buffer, region) = named.region(unit, d).ok_or_else(gap)?;
+         // As `attachment_view` refuses a place past the texture's one level and slice.
+@@ -8689,8 +8686,8 @@ pub(crate) trait TextureObject {
+         }
+         let core = &object.core;
+         let mut kept = lock(&resolving.image);
+-        let (view, image) = match &*kept {
+-            Some(made) => (made.view, made.image),
++        let made = match &mut *kept {
++            Some(made) => made,
+             None => {
+                 // SAFETY: the device is live, and the texture's plan checked the image's usage
+                 // against its image format query for the shape (`Plan::resolves`).
+@@ -8699,13 +8696,20 @@ pub(crate) trait TextureObject {
+                         .map_err(|unmade| unmade.error(d))?;
+                 core.counters.rise(Gauge::ResolveImages);
+                 core.counters.rise_by(Gauge::ResolveImageBytes, bytes);
+-                let mut made = Resolved {
++                kept.insert(Resolved {
+                     core: Arc::clone(core),
+                     image,
+                     backing,
+                     bytes,
+-                    view: vk::ImageView::null(),
+-                };
++                    views: Vec::new(),
++                })
++            }
++        };
++        let image = made.image;
++        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
++        let view = match made.views.iter().find(|(f, _)| *f == format) {
++            Some(&(_, view)) => view,
++            None => {
+                 let range = vk::ImageSubresourceRange {
+                     aspect_mask: vk::ImageAspectFlags::COLOR,
+                     base_mip_level: 0,
+@@ -8715,12 +8719,12 @@ pub(crate) trait TextureObject {
+                 };
+                 let identity = vk::ComponentMapping::default();
+                 let kind = vk::ImageViewType::TYPE_2D;
+-                // SAFETY: the image is bound, 2D of one level and layer, of the plan's format,
+-                // with the attachment usage; a refusal frees it as `made` drops.
+-                made.view =
+-                    unsafe { image_view(core, image, kind, plan.format, identity, range, None) }?;
+-                let made = kept.insert(made);
+-                (made.view, made.image)
++                // SAFETY: the optimal image is bound, 2D of one level and layer, of this
++                // format or mutable with it listed. The view needs only the attachment usage.
++                let view =
++                    unsafe { image_view(core, image, kind, format, identity, range, Some(usage)) }?;
++                made.views.push((format, view));
++                view
+             }
+         };
+         let attachment = Attachment {
+@@ -8736,11 +8740,11 @@ pub(crate) trait TextureObject {
+             // under unified image layouts.
+             home: core.home(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+             extent: [d.width, d.height],
+-            format: plan.format,
++            format,
+             word: None,
+             samples: vk::SampleCountFlags::TYPE_1,
+             linear: false,
+-            view_usage: plan.image_usage(),
++            view_usage: usage,
+         };
+         let texel = u64::from(unit.bytes);
+         let copy = ResolveCopy {
+@@ -11284,6 +11288,23 @@ mod explicit_in_block_tests {
+         let ok = bind_in_block(0x10000, 0x200000, Some(294_912), Some(294_912));
+         assert_eq!(unfit_explicit_in_block(&laid, &req, false, ok), None);
+ 
++        let padded = vk::MemoryRequirements {
++            size: req.size + 64,
++            ..req
++        };
++        let rows = bind_in_block(0x10000, 0x200000, Some(laid.size), None);
++        assert_eq!(
++            unfit_explicit_in_block(&laid, &padded, false, rows),
++            Some(OverCause::RenderReach)
++        );
++        let sampled = bind_in_block(0x10000, 0x200000, None, None);
++        assert_eq!(
++            unfit_explicit_in_block(&laid, &padded, false, sampled),
++            None
++        );
++        let offset = vk::SubresourceLayout { offset: 64, ..laid };
++        assert!(!explicit_past_reach(&offset, &padded, rows));
++
+         let short_reach = bind_in_block(0x10000, 0x200000, Some(294_911), Some(294_912));
+         assert_eq!(
+             unfit_explicit_in_block(&laid, &req, false, short_reach),
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index e07c982fd96763bc3ef05687b99ce820f682c919..0c8fdf2818d55f64dfce4ed707d796d799e72fe9 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 636;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2637;
++pub const RUNTIME_VERSION: u32 = 2638;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

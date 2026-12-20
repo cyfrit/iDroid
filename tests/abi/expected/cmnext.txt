@@ -1,0 +1,11 @@
+extended call: ok
+returned common: 0x8a000800
+returned fork: 0x14
+linkid equals fileid: 1
+linkid nonzero: 1
+relpath equals fullpath: 1
+relpath absolute: 1
+relpath length: 1
+relpath without extended option: -22
+fork totalsize with extended option: -22
+end: reached

@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gru <109289031+sillygru@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:29:58 +0000
+Subject: [PATCH] bundle: resolve OpenGL ES's multisampled drawables late
+
+AppleMetalGLRenderer of iOS 27.2.1 asks a render encoder for the private
+setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:, naming the
+resolve target of a multisampled renderbuffer once the pass has begun.
+Without it the renderer resolves in a draw with the viewport transform off,
+which the host does not make: an MSAA GL app showed a corner of its frame.
+
+Answer it. The encoder stores the samples, and at its end a pass of their
+own resolves them. A resolve into another format (GL's RGBA renderbuffer
+into its BGRA drawable), which the runtime's resolve does not take, or into
+a y-inverted target goes through a texture of the samples' format, copied
+into the target bottom up where inverted.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm  | 83 +++++++++++++++++++++++++
+ guest/bundle/src/RgfxRotatedSurface.h   |  5 ++
+ guest/bundle/src/RgfxRotatedSurface.mm  | 51 ++++++++++++++-
+ guest/bundle/tests/protocol_members.txt |  4 +-
+ 4 files changed, 138 insertions(+), 5 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 5b48b8bfc73bf68cb146441ef3fea793e3e65432..3cd89a1f85e08333b6f2ddc07e0e71243ad1040b 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -1816,6 +1816,9 @@ - (void)rgfxTakeStopped;
+ // command buffer vends them.
+ @interface RgfxRenderCommandEncoder ()
+ @property(nonatomic, strong) MTLRenderPassDescriptor *rgfxRotatedStores;
++// The pass's multisampled colour attachments without a resolve texture, which the private
++// setColorResolveTexture:...atIndex: can still give one.
++- (void)rgfxNoteLateResolves:(MTLRenderPassDescriptor *)pass;
+ @property(nonatomic, strong) RgfxSeparateDepthStencil *rgfxSeparateDepthStencil;
+ // At a draw: each stage's bound textures over IOSurfaces its function writes, as written. Direct:
+ // a draw calls it with no message.
+@@ -2234,6 +2237,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+ 	const bool programmed = fillSamplePositions(renderPassDescriptor, &positions);
+ 	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
+ 		return nil;
++	MTLRenderPassDescriptor *asked = renderPassDescriptor;
+ 	MTLRenderPassDescriptor *stores = nil;
+ 	if (rotate)
+ 		renderPassDescriptor = rgfxRotatedPrepare(self, renderPassDescriptor, &stores);
+@@ -2261,6 +2265,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+ 		enc.rgfxRotatedStores = stores;
+ 	if (dsStores != nil)
+ 		enc.rgfxSeparateDepthStencil = dsStores;
++	[enc rgfxNoteLateResolves:asked];
+ 	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
+ 	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot] begin:YES];
+ 	return enc;
+@@ -4424,6 +4429,10 @@ @implementation RgfxRenderCommandEncoder {
+ 	// index:, where `_restartSet` (else their index type's all-ones index, as before any call).
+ 	BOOL _restartSet;
+ 	NSUInteger _restartIndex;
++	// The multisampled attachments a late resolve may name (rgfxNoteLateResolves:), with the
++	// resolve and store each was given, and which resolves are y-inverted, by index.
++	MTLRenderPassDescriptor *_lateResolves;
++	uint8_t _lateYInvert;
+ }
+ 
+ - (void)rgfxNoteDrawWrites
+@@ -4563,10 +4572,78 @@ - (void)endEncoding
+ 			[(RgfxCmdBuffer *)_commandBufferHold rgfxNoteAttachmentTransferFailure];
+ 		_rgfxSeparateDepthStencil = nil;
+ 	}
++	if (_lateResolves != nil) {
++		MTLRenderPassDescriptor *late = _lateResolves;
++		_lateResolves = nil;
++		for (NSUInteger i = 0; i < 8; i++) {
++			MTLRenderPassColorAttachmentDescriptor *a = late.colorAttachments[i];
++			const MTLStoreAction action = a.storeAction;
++			if (a.resolveTexture == nil || (action != MTLStoreActionMultisampleResolve &&
++			                                action != MTLStoreActionStoreAndMultisampleResolve))
++				continue;
++			rgfxResolveLate((RgfxCmdBuffer *)_commandBufferHold, a,
++			                ((_lateYInvert >> i) & 1) != 0);
++		}
++	}
+ 	// Last: the buffer may go with it, and its RgfxEncoder with it.
+ 	_commandBufferHold = nil;
+ }
+ 
++- (void)rgfxNoteLateResolves:(MTLRenderPassDescriptor *)pass
++{
++	for (NSUInteger i = 0; i < 8; i++) {
++		MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[i];
++		if (a.texture.sampleCount <= 1 || a.resolveTexture != nil)
++			continue;
++		if (_lateResolves == nil)
++			_lateResolves = [MTLRenderPassDescriptor renderPassDescriptor];
++		_lateResolves.colorAttachments[i].texture = a.texture;
++		_lateResolves.colorAttachments[i].slice = a.slice;
++		_lateResolves.colorAttachments[i].level = a.level;
++		_lateResolves.colorAttachments[i].depthPlane = a.depthPlane;
++		_lateResolves.colorAttachments[i].storeAction = a.storeAction;
++	}
++}
++
++// The private resolve OpenGL ES names once its pass has begun (measured: AppleMetalGLRenderer of
++// iOS 27.2.1 asks for it, and without it resolves in a draw with the viewport transform off,
++// which the host does not make). The samples are stored, and a pass of their own resolves them
++// at endEncoding.
++- (void)setColorResolveTexture:(id<MTLTexture>)texture
++                         slice:(NSUInteger)slice
++                    depthPlane:(NSUInteger)depthPlane
++                         level:(NSUInteger)level
++                       yInvert:(BOOL)yInvert
++                       atIndex:(NSUInteger)index
++{
++	if (index >= 8 || _lateResolves.colorAttachments[index].texture == nil) {
++		RGFX_UNSUPPORTED("a late resolve of an attachment that is not multisampled");
++		return;
++	}
++	MTLRenderPassColorAttachmentDescriptor *a = _lateResolves.colorAttachments[index];
++	a.resolveTexture = texture;
++	a.resolveSlice = slice;
++	a.resolveDepthPlane = depthPlane;
++	a.resolveLevel = level;
++	if (yInvert)
++		_lateYInvert |= static_cast<uint8_t>(1u << index);
++	else
++		_lateYInvert &= static_cast<uint8_t>(~(1u << index));
++}
++- (void)setColorResolveTexture:(id<MTLTexture>)texture
++                         slice:(NSUInteger)slice
++                    depthPlane:(NSUInteger)depthPlane
++                         level:(NSUInteger)level
++                       atIndex:(NSUInteger)index
++{
++	[self setColorResolveTexture:texture
++	                       slice:slice
++	                  depthPlane:depthPlane
++	                       level:level
++	                     yInvert:NO
++	                     atIndex:index];
++}
++
+ // --- state -------------------------------------------------------------------
+ 
+ - (void)rgfxApplyViewports
+@@ -4722,6 +4799,12 @@ - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colo
+ {
+ 	if (_rgfxRotatedStores != nil && colorAttachmentIndex < 8)
+ 		_rgfxRotatedStores.colorAttachments[colorAttachmentIndex].storeAction = storeAction;
++	if (colorAttachmentIndex < 8 && _lateResolves.colorAttachments[colorAttachmentIndex].texture) {
++		_lateResolves.colorAttachments[colorAttachmentIndex].storeAction = storeAction;
++		if (storeAction == MTLStoreActionMultisampleResolve ||
++		    storeAction == MTLStoreActionStoreAndMultisampleResolve)
++			storeAction = MTLStoreActionStore;
++	}
+ 	_enc->renderSetColorStoreAction(static_cast<uint64_t>(storeAction), colorAttachmentIndex);
+ }
+ - (void)setDepthStoreAction:(MTLStoreAction)storeAction
+diff --git a/guest/bundle/src/RgfxRotatedSurface.h b/guest/bundle/src/RgfxRotatedSurface.h
+index 2ba29a2611d64be199ff30f7ef3c39bd3c25ae19..c86aea73e7d49f139b3c6ef26bf4c6fbcbf3b9d5 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.h
++++ b/guest/bundle/src/RgfxRotatedSurface.h
+@@ -51,6 +51,11 @@ MTLRenderPassDescriptor *rgfxRotatedPrepare(id<RgfxTurnBuffer> buffer, MTLRender
+ /// After the whole pass, including every parallel sub-encoder, has ended.
+ void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *stores);
+ 
++// Resolves `a`'s stored samples into its resolveTexture in a pass of their own, rows bottom up
++// where `yInvert`, as an Apple GPU stores an inverted resolve.
++void rgfxResolveLate(id<RgfxTurnBuffer> buffer, MTLRenderPassColorAttachmentDescriptor *a,
++                     bool yInvert);
++
+ NS_ASSUME_NONNULL_END
+ 
+ #endif // RGFX_ROTATED_SURFACE_H_
+diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
+index 033e4ba4e92973b0e5d431cfa2fad86f7ad92773..3faa00e12ed5e82350008a1dcfcd30823aa7eac1 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.mm
++++ b/guest/bundle/src/RgfxRotatedSurface.mm
+@@ -216,10 +216,13 @@ static bool yInverted(MTLRenderPassColorAttachmentDescriptor *a)
+ 
+ // Private textures of `target`'s shape, made once each under one lock, so a texture once
+ // attached is the one every later pass finds: the one an inverted pass draws in instead of
+-// `target`, and the readable copy a Load flips from where `target` is not shader-readable.
++// `target`, the readable copy a Load flips from where `target` is not shader-readable, and the
++// texture of the samples' format a late resolve goes through.
+ static char kRgfxInvertedDrawn;
+ static char kRgfxInvertedLoaded;
+-static id<MTLTexture> invertedTexture(id<MTLTexture> target, const char *key)
++static char kRgfxResolved;
++static id<MTLTexture> invertedTexture(id<MTLTexture> target, const char *key,
++                                      MTLPixelFormat format = MTLPixelFormatInvalid)
+ {
+ 	static std::mutex lock;
+ 	std::lock_guard<std::mutex> hold(lock);
+@@ -227,7 +230,9 @@ static bool yInverted(MTLRenderPassColorAttachmentDescriptor *a)
+ 	if (texture != nil)
+ 		return texture;
+ 	MTLTextureDescriptor *d =
+-	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
++	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format != MTLPixelFormatInvalid
++	                                                                 ? format
++	                                                                 : target.pixelFormat
+ 	                                                       width:target.width
+ 	                                                      height:target.height
+ 	                                                   mipmapped:NO];
+@@ -350,3 +355,43 @@ void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *stores
+ 			turn(buffer, (RgfxTexture *)a.resolveTexture, false);
+ 	}
+ }
++
++void rgfxResolveLate(id<RgfxTurnBuffer> buffer, MTLRenderPassColorAttachmentDescriptor *a,
++                     bool yInvert)
++{
++	id<MTLTexture> target = a.resolveTexture;
++	// OpenGL ES resolves its RGBA renderbuffer into a BGRA drawable, which Metal's resolve does not
++	// take: such a resolve, and an inverted one, goes through a texture of the samples' format.
++	const bool apart = yInvert || target.pixelFormat != a.texture.pixelFormat;
++	if (apart && (target.textureType != MTLTextureType2D || a.resolveLevel != 0)) {
++		rgfxLogLine(@"RGFX: no late resolve into a %lu-type texture at level %lu (format %lu from "
++		            @"%lu, y-inverted %d)",
++		            (unsigned long)target.textureType, (unsigned long)a.resolveLevel,
++		            (unsigned long)target.pixelFormat, (unsigned long)a.texture.pixelFormat,
++		            (int)yInvert);
++		return;
++	}
++	id<MTLTexture> into =
++	    apart ? invertedTexture(target, &kRgfxResolved, a.texture.pixelFormat) : target;
++	if (into == nil)
++		return;
++	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++	MTLRenderPassColorAttachmentDescriptor *c = pass.colorAttachments[0];
++	c.texture = a.texture;
++	c.slice = a.slice;
++	c.level = a.level;
++	c.depthPlane = a.depthPlane;
++	c.loadAction = MTLLoadActionLoad;
++	c.storeAction = a.storeAction;
++	c.resolveTexture = into;
++	if (!apart) {
++		c.resolveSlice = a.resolveSlice;
++		c.resolveDepthPlane = a.resolveDepthPlane;
++		c.resolveLevel = a.resolveLevel;
++	}
++	id<MTLRenderCommandEncoder> encoder = [buffer rgfxRenderEncoder:pass rotateTargets:YES];
++	encoder.label = @"RGFX late resolve";
++	[encoder endEncoding];
++	if (apart)
++		turnInto(buffer, into, target, yInvert ? 4 : 0, @"RGFX store late resolve");
++}
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index a2bdf243449df6fde609a16b09e8e052143f2f65..9b3e8fc620734bb1c8636273f49a8f777de481f1 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1779,8 +1779,8 @@ isMemorylessRender metal NO, as Metal's IOAccel render encoder, MTLIOAccelRender
+ resetTileCondition absent %spi-neither
+ setAlphaTestReferenceValue: implemented
+ setClipPlane:p2:p3:p4:atIndex: absent %spi-neither
+-setColorResolveTexture:slice:depthPlane:level:atIndex: absent %spi-neither
+-setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex: absent %spi-neither
++setColorResolveTexture:slice:depthPlane:level:atIndex: implemented
++setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex: partial a late resolve of an attachment that is not multisampled
+ setCommandDataCorruptModeSPI: absent %spi-neither
+ setDepthCleared gap what Metal's encoder does with it is not established; this does nothing
+ setDepthClipModeSPI: implemented

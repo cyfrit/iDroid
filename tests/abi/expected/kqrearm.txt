@@ -1,0 +1,7 @@
+read: initial 1 re-add 1 plain-add 1 enable 1 re-enable 1 extra 0
+write: initial 1 re-add 1 plain-add 1 enable 1 re-enable 1 extra 0
+read-clear: flags 0x20 updated 1 repeat 0
+write-level: flags 0 updated 1 repeat 1
+read-oneshot: flags 0x10 updated 1 repeat 0
+write-dispatch: flags 0x80 updated 1 repeat 0
+end: reached

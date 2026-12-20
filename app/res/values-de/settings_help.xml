@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_advanced_graphics">Erweiterte Grafik</string>
+    <string name="settings_developer_diagnostics">Entwicklerdiagnose</string>
+    <string name="settings_help_button">Hilfe zu %1$s</string>
+    <string name="settings_mac_resolution_help">Begrenzt die macOS-Renderauflösung auf dem integrierten Bildschirm dieses Geräts, während das Seitenverhältnis erhalten bleibt. Externe Monitore und Desktop auf einem Computer sind nicht betroffen. Eine niedrigere Auflösung senkt die GPU- und Speicherlast auf hochauflösenden Tablets und Mittelklasse-GPUs. Änderungen wirken beim nächsten Start von macOS.</string>
+    <string name="settings_refresh_help">Auto folgt der Bildwiederholrate, die Android erlaubt. Eine Grenze von 60 Hz oder 30 Hz spart Strom, kann Bewegungen aber weniger flüssig machen. Änderungen wirken beim nächsten Start des Gasts.</string>
+    <string name="settings_turnip_help">Diese Einstellung gilt nur, wenn iDroid den Turnip-Grafiktreiber verwendet. Wenn du schwarze Punkte oder verzerrte Grafik siehst, wähle Sicher (Kein UBWC) und starte den Gast neu.</string>
+    <string name="settings_logs_help">Tippe auf „Protokolle teilen“, um eine ZIP-Datei auf diesem Gerät zu erstellen und auszuwählen, wohin sie geteilt wird. Die Datei kann Gerätedetails, Dateinamen und Absturzberichte enthalten. Prüfe sie vor dem öffentlichen Posten auf persönliche Informationen. Die ZIP kann die letzten 64 KiB des vorherigen Startprotokolls enthalten.</string>
+</resources>

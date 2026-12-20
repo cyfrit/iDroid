@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="panel_brightness">Độ sáng iDroid</string>
+    <string name="panel_brightness_follow">Theo độ sáng hệ thống</string>
+    <string name="panel_guest">Dùng độ sáng của hệ thống khách</string>
+    <string name="panel_guest_detail">Dùng thanh trượt Control Center thay cho các cài đặt bên trên khi hệ thống khách đang chạy. Chỉ áp dụng cho cửa sổ này.</string>
+</resources>

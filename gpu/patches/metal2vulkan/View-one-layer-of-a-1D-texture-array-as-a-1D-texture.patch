@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Thu, 17 Dec 2026 15:03:59 +0000
+Subject: [PATCH] View one layer of a 1D texture array as a 1D texture
+
+Metal on an M5 makes a swizzled 1D view of a single slice of a
+1D array. The image already has the right dimension. Select one
+layer and keep the existing swizzle and subresource range logic.
+Reject more than one slice before creating the Vulkan view.
+
+All seven view device tests passed on Mesa KosmicKrisp on an M5,
+including the one-layer array and a nonzero base layer. No validation
+layer. RUNTIME_VERSION 2634.
+
+iDroid: #2961
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ crates/metal2vulkan-runtime/README.md         |  2 +-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ crates/metal2vulkan-runtime/src/tests/view.rs | 74 +++++++++++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 12 +--
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ 5 files changed, 84 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 7b64e1cb9c037674444030fa92d8f45f079daa68..9cbd2207ad651bba035c2b7a507cba3db1e5ccfe 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -2935,7 +2935,7 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   view of a texture over a buffer names the parent's bytes in it; its hazards are its parent's. Built:
+   the parent's own pixel format, over every slice in the parent's type, a slice subrange of a 1D
+   or 2D array or of a cube array's cubes, a 2D texture as a 2D array of its one slice, one slice
+-  of a 2D array as a 2D texture, a cube's or a cube array's faces as a 2D texture (one face) or a
++  of a 1D or 2D array as a 1D or 2D texture respectively, a cube's or a cube array's faces as a 2D texture (one face) or a
+   2D array (any faces), six of a cube array's faces as a cube, and a cube as a cube array of one
+   cube, each over any level subrange; a view of a view is a view of the first parent. Refused, as
+   Metal's validation
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 26c57163571475daa2da9078a88cb220c55f0849..7319eb95f5bae7cc0d3e8a21724d02a804a660f4 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -1064,6 +1064,7 @@ labels! {
+     TextureFactsLinearAlignment = "texture_facts_linear_alignment",
+     TextureFactsPastCap = "texture_facts_past_cap",
+     TextureFactsSweep = "texture_facts_sweep",
++    TextureViewsOfLines = "texture_views_of_lines",
+     TextureViews = "texture_views",
+     TextureViewsOfCubes = "texture_views_of_cubes",
+     TwoPlaneFourColorFetch = "two_plane_four_color_fetch",
+diff --git a/crates/metal2vulkan-runtime/src/tests/view.rs b/crates/metal2vulkan-runtime/src/tests/view.rs
+index 8418406dbdc1d9132b4692a0393e4c4847e562e8..ca37d640637727c2a2a53ff316df87aa3143820b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/view.rs
++++ b/crates/metal2vulkan-runtime/src/tests/view.rs
+@@ -220,6 +220,80 @@ mod on_device {
+         });
+     }
+ 
++    #[test]
++    fn every_device_views_one_layer_of_a_1d_array_as_a_line() {
++        each_device(Label::TextureViewsOfLines, |name, _, device| {
++            device
++                .grant_indices(IndexClass::Texture, 4096, 2)
++                .expect("a grant");
++            let format = PixelFormat::RGBA16Float;
++            let mut d = TextureDescriptor::new(TextureType::Type1DArray, format, 256, 1);
++            d.usage = TextureUsage::SHADER_READ;
++            d.storage_mode = StorageMode::Shared;
++            let block = device
++                .take_block(MemoryClass::Shared, 2048)
++                .expect("a block");
++            let out = device
++                .new_buffer(block.id, 0, 2048, Some(0))
++                .expect("a buffer");
++            let queue = device.new_command_queue(1).expect("a queue");
++            for count in [1, 3] {
++                d.array_length = count;
++                let parent = device.new_texture(&d, Some(4096)).expect("an array");
++                let data = [count as u8; 2048];
++                parent
++                    .replace_region(
++                        Region {
++                            origin: [0; 3],
++                            size: [256, 1, 1],
++                        },
++                        0,
++                        count - 1,
++                        crate::HostBytes::from(&data[..]),
++                        0,
++                        0,
++                    )
++                    .expect("last layer");
++                let swizzle = TextureSwizzleChannels {
++                    red: TextureSwizzle::Blue,
++                    blue: TextureSwizzle::Red,
++                    ..TextureSwizzleChannels::DEFAULT
++                };
++                let line = parent
++                    .new_texture_view_with_swizzle(
++                        format,
++                        TextureType::Type1D,
++                        0..1,
++                        count - 1..count,
++                        swizzle,
++                        Some(4097),
++                    )
++                    .expect("a line");
++                assert_eq!(line.descriptor().texture_type, TextureType::Type1D);
++                assert_eq!(line.descriptor().array_length, 1);
++                assert_eq!(line.descriptor().swizzle, swizzle);
++                assert_eq!(
++                    bytes(&queue, &line, &out, 8),
++                    data,
++                    "{name}: layer {}",
++                    count - 1
++                );
++                if count > 1 {
++                    assert!(matches!(
++                        parent.new_texture_view(
++                            format,
++                            TextureType::Type1D,
++                            0..1,
++                            0..2,
++                            Some(4097)
++                        ),
++                        Err(Error::Refused(Refusal::TextureViewSlices { .. }))
++                    ));
++                }
++            }
++        });
++    }
++
+     #[test]
+     fn every_device_views_levels_and_slices_of_a_texture() {
+         each_device(Label::TextureViews, |name, _, device| {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..c82733e9aa197b2888b381eaf5716d9c0f5e5a10 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -7255,7 +7255,8 @@ impl Texture {
+     /// writes through either reach the same bytes, as Metal's do.
+     ///
+     /// Built: the texture's own pixel format or another its image lists, over every slice in the
+-    /// texture's own type, a slice subrange of a 1D or 2D array or of a cube array's cubes, a 2D
++    /// texture's own type, a slice subrange of a 1D or 2D array or of a cube array's cubes,
++    /// one slice of a 1D array as a 1D texture, a 2D
+     /// texture as a 2D array of its one slice, one slice of a 2D array as a 2D texture, a cube's or
+     /// a cube array's faces as a 2D texture (one face) or a 2D array (any faces), six of a cube
+     /// array's faces as a cube, a cube as a cube array of one cube, and six slices of a square 2D
+@@ -7532,7 +7533,7 @@ impl Texture {
+             !flagged && !formats::views_without_usage(p.pixel_format, pixel_format);
+         let every_slice = slice_count == self::slices(p);
+         let fits = match texture_type {
+-            T::Type2D => slice_count == 1,
++            T::Type1D | T::Type2D => slice_count == 1,
+             T::Cube => slice_count == 6,
+             T::CubeArray => slice_count.is_multiple_of(6),
+             _ => true,
+@@ -7543,9 +7544,9 @@ impl Texture {
+                 slice_count,
+             }));
+         }
+-        // Metal's casts (Apple's `makeTextureView(pixelFormat:textureType:levels:slices:)`): 1D to
+-        // 1D, 2D to 2D or a 2D array, a 2D array, a cube or a cube array to any of those four, and
+-        // 3D to 3D. Vulkan views a cube's or a cube array's image, which is cube-compatible, as a
++        // Metal views a single layer of a 1D or 2D array as a non-array texture. Both
++        // views keep the image dimension and select the layer in the subresource range.
++        // Vulkan views a cube's or a cube array's image, which is cube-compatible, as a
+         // 2D texture, a 2D array of its layers, a cube of six of them or a cube array of a multiple
+         // of six (`imageCubeArray`, in the floor), and any image as a 2D array of one layer, with
+         // no query, so each is one form on every device.
+@@ -7556,6 +7557,7 @@ impl Texture {
+                     return gap(TextureViewKind::Slices);
+                 }
+             }
++            (T::Type1DArray, T::Type1D) => {}
+             (T::Type2D, T::Type2DArray) | (T::Type2DArray, T::Type2D) => {}
+             (T::Cube | T::CubeArray, T::Type2D | T::Type2DArray | T::Cube | T::CubeArray) => {}
+             (T::Type2DArray, T::Cube | T::CubeArray) if inner.imaged().cube => {}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 589c783f0817f9cbfa7ddd93e2eee7d742f482e2..e07c982fd96763bc3ef05687b99ce820f682c919 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 636;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2636;
++pub const RUNTIME_VERSION: u32 = 2637;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

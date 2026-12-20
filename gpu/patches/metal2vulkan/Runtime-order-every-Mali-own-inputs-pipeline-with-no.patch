@@ -1,0 +1,334 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arlia=20=C3=89toile?=
+ <70079806+Arlia-Etoile@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 10:47:36 +0000
+Subject: [PATCH] Runtime: order every Mali own-inputs pipeline, with no
+ unflagged barrier
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On ARM's proprietary driver, give every pipeline made against an
+ordered own-inputs subpass the rasterization-order blend flag, not only
+those whose fragment function reads an input attachment. No draw is
+then unflagged, so a read in place needs no by-region barrier after a
+draw that reads nothing; the first read of each rendering instance
+keeps its load-to-read barrier. Without that one a Mali-G925 showed
+horizontal streaks in a video layer read in place (Douyin).
+
+On Mali each such barrier inside the rendering drains the tile's
+fragment work, and Core Animation paid one before every material or
+blur layer after the draws that read nothing. On a Pixel 8 (Mali-G715)
+the in-pass barriers of a minute of Control Center, Notification Center
+and Today View gestures fell from 12,362 to 3,304 and the mean composite
+pass from 1.46 ms to 1.29 ms. Flagging non-reading pipelines cost
+nothing measurable there, Mercury's wallpaper included; Qualcomm's
+driver serializes them (#1613), so the gating stays for every other
+driver.
+
+The device tests expect it: every ordered pipeline flagged, and one
+in-pass barrier a pass where the blended draws read nothing. Also
+check the barrier count after a plain draw in the texture-read tests.
+Bump RUNTIME_VERSION to 2635 for the changed pipeline flags and barriers.
+
+Upstream-Status: Pending
+Signed-off-by: Arlia Étoile <70079806+Arlia-Etoile@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 19 ++++++++---
+ crates/metal2vulkan-runtime/src/render.rs     |  6 ++--
+ .../src/render_encoder.rs                     |  9 +++--
+ crates/metal2vulkan-runtime/src/tests/draw.rs | 22 ++++++------
+ .../src/tests/in_place_reads.rs               | 34 +++++++++++++------
+ .../src/tests/pipeline_libraries.rs           |  8 +++--
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ 7 files changed, 65 insertions(+), 35 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index e7b7610b3e31e67009d38ce9afc969ccd5c09c2a..eb535015471e67b605537844cc0b8217b8562145 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -326,6 +326,15 @@ pub(crate) struct Core {
+     /// Whether the own inputs form orders its colour reads in primitive order
+     /// ([`floor::Capabilities::raster_order`]).
+     pub(crate) raster_order: bool,
++    /// [`raster_order`](Self::raster_order) on ARM's proprietary Mali driver: every pipeline made
++    /// against an ordered subpass takes the rasterization-order blend flag, not only those that
++    /// read input attachments, so no read in place but a rendering's first needs a by-region
++    /// barrier inside it (`crate::render`, `RenderEncoder::in_place_ordered`). On Mali such a
++    /// barrier drains the tile's fragment work, and Core Animation paid one before each material
++    /// or blur layer after the draws that read nothing; the
++    /// flag costs Mali's fine meshes nothing measurable (iOS's Mercury wallpaper), where
++    /// Qualcomm's driver serializes them (#1613), so it stays off there.
++    pub(crate) raster_order_all: bool,
+     /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
+     /// depth-range folding twin (`render_encoder.rs`).
+     pub(crate) shader_clip_distance: bool,
+@@ -1209,7 +1218,9 @@ impl Device {
+             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
+             max_vertex_stride: limits.max_vertex_input_binding_stride,
+         };
+-        let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
++        let driver = vulkan12.driver_id;
++        let qualcomm = driver == vk::DriverId::QUALCOMM_PROPRIETARY;
++        let arm_proprietary = driver == vk::DriverId::ARM_PROPRIETARY;
+         let adreno_two_subpasses = qualcomm;
+         let rebinds_arrays = qualcomm;
+         let adreno_drain_compute_bda = qualcomm;
+@@ -1237,10 +1248,7 @@ impl Device {
+         imports.non_coherent_host_import =
+             cfg!(all(target_os = "android", target_arch = "aarch64"))
+                 && coherence.is_some()
+-                && matches!(
+-                    vulkan12.driver_id,
+-                    vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK
+-                );
++                && (arm_proprietary || driver == vk::DriverId::MESA_PANVK);
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+@@ -1292,6 +1300,7 @@ impl Device {
+             tile_image_color_read: capabilities.tile_image_color_read,
+             unified_layouts: capabilities.unified_layouts,
+             raster_order: capabilities.raster_order,
++            raster_order_all: capabilities.raster_order && arm_proprietary,
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 379a91f6494fad94db9a6343075aacf956ca4f75..f120d0e4a39d11c88422627b84d2cfed12dcf30d 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3649,8 +3649,10 @@ impl RenderCompiled {
+                 // the subpass's flag needs no pipeline's (the subpass "supports pipelines created
+                 // with" it); and the second scope of the flag's dependency is the input attachment
+                 // reads of its own pipeline's fragments, so a pipeline that reads none gains
+-                // nothing by it.
+-                if pass.ordered && reads_inputs {
++                // nothing by it. Where the device asks for it on every pipeline of an ordered
++                // subpass (`Core::raster_order_all`, Mali), the encoder records no in-pass barrier
++                // after a draw that reads nothing.
++                if pass.ordered && (reads_inputs || self.core.raster_order_all) {
+                     blend = blend.flags(
+                         vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+                     );
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 23f491a6310d9a239946d45d1e18028503d12356..7f217a22139d03c2f61f9337e2ea6ced260ec199 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3255,6 +3255,9 @@ impl RenderCommandEncoder {
+         // input read. Rasterization order covers the later input reads in this subpass, except
+         // after draws whose pipeline carries no rasterization-order flag (a fragment function
+         // that reads no input attachment): their writes need a by-region barrier first.
++        // Where every pipeline of the ordered subpass takes the rasterization-order flag
++        // (`Core::raster_order_all`) no draw is unflagged, so only the first read pays one: a
++        // Mali-G925 without it shows streaks in a video layer read in place (Douyin).
+         self.pixel_owed = self.in_place_first_pending
+             // Qualcomm's two-subpass path also needs the by-region barrier between reads.
+             || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses))
+@@ -5154,8 +5157,10 @@ impl RenderCommandEncoder {
+         }
+         (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
+         // A pipeline that reads no input attachment takes no rasterization-order flag
+-        // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
+-        self.in_place_unflagged |= own_inputs && !inputs;
++        // (`crate::render`) unless every pipeline of an ordered subpass takes it
++        // (`Core::raster_order_all`); a later read of what an unflagged one wrote pays the
++        // in-pass barrier.
++        self.in_place_unflagged |= own_inputs && !inputs && !self.core.raster_order_all;
+         if separate_fetches {
+             self.fetch_colors = fetch_colors;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index d4db7e53cfca75f9b7dc82837395c01473327ce3..3aa741a0ded8b7b40a5f94614e27257a37fcd501 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -4208,9 +4208,9 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+     /// shadow goes before the rendering begins (`Metrics::rendering_interrupts`). In
+     /// place, on a device without the loop whose target takes the input usage, the read at the
+     /// fragment's own pixel goes through the pass's input attachment: nothing ends the rendering
+-    /// or is copied, and the barriers, the first read's and the memory barrier's, are inside the
+-    /// subpass. The copies,
+-    /// their bytes and the live shadows are printed. Under unified image layouts
++    /// or is copied. The first read waits on a barrier inside the subpass. The second needs
++    /// one only if the plain draw was unflagged. The copies, their bytes and the live shadows
++    /// are printed. Under unified image layouts
+     /// (`floor::Capabilities::unified_layouts`) the target is at home in the general layout, which
+     /// the pass renders it in, so the pass, which opens its command buffer, records no start
+     /// barrier, and its end records a barrier only for the feedback layout's move home: through
+@@ -4285,14 +4285,15 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 // around the copy, the segment's end, and the upload's two, which the submission
+                 // records ahead of the pass: the one that moves the new shadow home, from
+                 // undefined to shader-read-only, where the copies' barriers take it from, and the
+-                // upload's end. In place: the pass's two, the first read's and the memory
+-                // barrier's inside the subpass, the segment's end. Under unified image layouts the pass's start records nothing,
+-                // and its end only the feedback layout's move home.
++                // upload's end. In place: the pass's two, the first read's barrier, a second
++                // after an unflagged draw, and the segment's end. Under unified image layouts
++                // the pass's start records nothing and its end only the feedback layout's move home.
++                let in_place_barriers = if device.core().raster_order_all { 1 } else { 2 };
+                 let start = u64::from(!color.renders_at_home());
+                 let home = u64::from(start != 0 || looped);
+                 let barriers = start + home + match (looped, in_place) {
+                     (true, _) => 3,
+-                    (false, true) => 3,
++                    (false, true) => 1 + in_place_barriers,
+                     (false, false) => 7,
+                 };
+                 assert_eq!(
+@@ -4322,7 +4323,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                     .collect();
+                 let expected = match (looped, in_place) {
+                     (true, _) => [start, home, 0, 0, 1, 0, 2],
+-                    (false, true) => [start, home, 0, 0, 1, 0, 2],
++                    (false, true) => [start, home, 0, 0, 1, 0, in_place_barriers],
+                     (false, false) => [start, home, 0, 0, 1, 2, 4],
+                 };
+                 assert_eq!(grown, expected, "{name} {case}: barriers by cause");
+@@ -4352,13 +4353,12 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                         "{name} {case}: home moves under unified layouts"
+                     );
+                 }
+-                // The memory barrier's barrier, inside the rendering, by region, before a read at
+-                // the fragment's own pixel: in place, and through the loop.
++                // By-region barriers before the reads at the fragment's own pixel.
+                 let own_pixel = case == "own pixel";
+                 assert_eq!(
+                     after.in_pass_barriers - before.in_pass_barriers,
+                     if in_place {
+-                        2
++                        in_place_barriers
+                     } else {
+                         u64::from(looped && own_pixel)
+                     },
+diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+index c1f7968e452a637f88ab642e051e098083641522..444f759d703e11dea694589ba4548b6b09e9fd36 100644
+--- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+@@ -41,10 +41,9 @@ mod on_device {
+     /// (`Metrics::in_pass_barriers` 1, `Metrics::rendering_interrupts` 1), and at the first texel
+     /// on the rendering ended and begun again (`Metrics::rendering_interrupts` 2). Without it,
+     /// where the target's image takes the input attachment usage, the own-pixel reads go in
+-    /// place: `Metrics::attachment_in_place_reads` grows by 2, each waits on an in-pass barrier
+-    /// (`Metrics::in_pass_barriers` 2: the pass's first read, and the one after a draw that reads
+-    /// none), and nothing is copied or ends the
+-    /// rendering; the first-texel reads go through the shadow (the first draw clears it before
++    /// place: `Metrics::attachment_in_place_reads` grows by 2. The first read waits on an in-pass
++    /// barrier and the second needs one only if the plain draw was unflagged. Nothing is copied
++    /// or ends the rendering. The first-texel reads go through the shadow (the first draw clears it before
+     /// the rendering begins, the one after the barrier copies the target into it, the rendering
+     /// ended and begun again around the copy: one copy, one interrupt) and read nothing in place.
+     /// In every form the draws make no pipeline and wait on none (`Metrics::pipelines_created`,
+@@ -122,8 +121,12 @@ mod on_device {
+                     after.first_use_waits - before.first_use_waits,
+                     after.rendering_interrupts - before.rendering_interrupts,
+                 ];
++                let barriers = if device.core().raster_order_all { 1 } else { 2 };
+                 let (form, want) = match (inputs && own_pixel, looped, own_pixel) {
+-                    (true, _, _) => ("the input attachment, in place", [0, 2, 2, 0, 0, 0, 0]),
++                    (true, _, _) => (
++                        "the input attachment, in place",
++                        [0, 2, barriers, 0, 0, 0, 0],
++                    ),
+                     (false, true, true) => (
+                         "the feedback loop, ordered at its pixels",
+                         [2, 0, 1, 0, 0, 0, 1],
+@@ -302,9 +305,10 @@ mod on_device {
+     /// alone (`Metrics::in_pass_barriers` 1); the third reads another pixel, so the barrier it
+     /// is still owed ends the rendering, records one barrier and begins it again
+     /// (`Metrics::rendering_interrupts` 2). Without the loop, where the target's image takes the
+-    /// input attachment usage, the own-pixel reads go in place, each after an in-pass barrier
+-    /// (the second after a draw that reads none), and the first-texel read copies the target into its shadow, the rendering ended
+-    /// and begun again around the copy; where it takes none, every read goes through the shadow:
++    /// input attachment usage, the own-pixel reads go in place. The first needs an in-pass
++    /// barrier and the second needs one only if the plain draw was unflagged. The first-texel
++    /// read copies the target into its shadow, the rendering ended and begun again around the
++    /// copy. Where it takes no input usage, every read goes through the shadow:
+     /// the first clears it before the rendering begins, the second copies the target into it, the
+     /// rendering ended and begun again around the copy, and the third finds it up to date. Each
+     /// device prints its form.
+@@ -376,9 +380,13 @@ mod on_device {
+                 after.attachment_read_copies - before.attachment_read_copies,
+                 after.rendering_interrupts - before.rendering_interrupts,
+             ];
++            let barriers = if device.core().raster_order_all { 1 } else { 2 };
+             let (form, want) = match (looped, inputs) {
+                 (true, _) => ("the feedback loop", [3, 0, 1, 0, 2]),
+-                (false, true) => ("the input attachment, then its shadow", [0, 2, 2, 1, 1]),
++                (false, true) => (
++                    "the input attachment, then its shadow",
++                    [0, 2, barriers, 1, 1],
++                ),
+                 (false, false) => ("its shadow", [0, 0, 0, 1, 1]),
+             };
+             assert_eq!(
+@@ -405,6 +413,8 @@ mod on_device {
+     /// drawn several times. On the in-place form with a device that blends `R32Float` natively,
+     /// each round's read pays an in-pass barrier (`Metrics::in_pass_barriers` grows by `ROUNDS`
+     /// per pass): the read after the blended draws that read none, or the pass's first read.
++    /// Where every ordered pipeline takes the flag (`Core::raster_order_all`, Mali), only the
++    /// pass's first read pays one.
+     #[test]
+     fn every_device_reads_in_place_what_the_blended_draws_before_wrote() {
+         use ash::vk;
+@@ -492,10 +502,12 @@ mod on_device {
+                 let after = counters.metrics();
+                 let in_place = core.render_pass_inputs && color.takes_input() && other.takes_input();
+                 if in_place && native_blend {
++                    let want = if core.raster_order_all { 1 } else { u64::from(ROUNDS) };
+                     assert_eq!(
+                         after.in_pass_barriers - before.in_pass_barriers,
+-                        u64::from(ROUNDS),
+-                        "{name}: pass {round}: a barrier for every read after a draw without the flag"
++                        want,
++                        "{name}: pass {round}: a barrier for the first read, and for every read \
++                         after a draw without the flag"
+                     );
+                 }
+                 let mut bytes = vec![0; (WIDE * WIDE * 4) as usize];
+diff --git a/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs b/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
+index c0d74d88fcd6eefc4e64ed62b59c9749176c233e..65f07726ad253f82b5511eb2baa7120d3e9fe3be 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
+@@ -260,8 +260,9 @@ mod on_device {
+     /// the device does (`floor::Capabilities::raster_order`), and the no inputs form's calls
+     /// one whose subpass does not; a call of `own`'s own inputs form that sets state takes the
+     /// blend flag that orders its reads where its subpass orders them, and no other call takes
+-    /// it: not `plain`'s in that same ordered subpass, which reads no input attachment, nor a
+-    /// link, which sets no state.
++    /// it: not `plain`'s in that same ordered subpass, which reads no input attachment (but on a
++    /// device that flags every ordered pipeline, `Core::raster_order_all`), nor a link, which
++    /// sets no state.
+     fn orders(
+         name: &str,
+         device: &Device,
+@@ -269,6 +270,7 @@ mod on_device {
+         plain: &RenderPipelineDescriptor,
+     ) {
+         let ordered = device.core().raster_order;
++        let all = device.core().raster_order_all;
+         let reading = state(name, device, own);
+         let other = state(name, device, plain);
+         let reading = lock(&reading.inner.compiled.passes).clone();
+@@ -302,7 +304,7 @@ mod on_device {
+                 );
+                 assert_eq!(
+                     call.ordered_blend,
+-                    reads && call.inputs && ordered && !call.linked,
++                    (reads || all) && call.inputs && ordered && !call.linked,
+                     "{name}: the blend flag of {call:?} (reads input attachments: {reads})"
+                 );
+             }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 206ba7245e1575609063d1ef7f4b7934222cfb55..5ee608d73d078d43500b03d1ef6144f4407635a5 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 636;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2634;
++pub const RUNTIME_VERSION: u32 = 2635;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

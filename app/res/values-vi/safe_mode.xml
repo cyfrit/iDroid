@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="safe_start">Khởi động ở chế độ an toàn</string>
+    <string name="safe_detail">Hãy lưu công việc trước. Lần khởi động này dùng kết xuất CPU, bỏ qua thiết lập camera và bỏ qua tham số kernel/lệnh khởi động tùy chỉnh. Lần khởi động sau sẽ dùng lại cài đặt bình thường.</string>
+    <string name="safe_failed">Không thể khởi động chế độ an toàn.</string>
+    <string name="safe_setup">Hãy hoàn tất thiết lập iDroid trước khi khởi động chế độ an toàn.</string>
+</resources>

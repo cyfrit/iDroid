@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -46,6 +47,17 @@ def make_patch(
 
 
 class PrHygieneTest(unittest.TestCase):
+    def test_unquote_git_path_decodes_octal_utf8(self):
+        spec = importlib.util.spec_from_file_location("check_pr_hygiene", CHECKER)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        self.assertEqual(module.unquote_git_path('"b/src/\\303\\251.txt"'), "b/src/é.txt")
+        self.assertEqual(module.unquote_git_path('"b/plain name.txt"'), "b/plain name.txt")
+        self.assertEqual(module.unquote_git_path('"b/one\\\\two.txt"'), "b/one\\two.txt")
+        bad = module.unquote_git_path('"b/\\377.txt"')
+        self.assertEqual(bad.encode("utf-8", "surrogateescape"), b"b/\xff.txt")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

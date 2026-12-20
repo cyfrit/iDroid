@@ -17,6 +17,18 @@ extern uint32_t g_panel_width;
 extern uint32_t g_panel_height;
 extern uint32_t g_panel_ppi;
 extern int g_touch_rotate;  // degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas
+// --glass-lead US: how long before a frame is on the glass the display's frame info says it was
+// shown, in microseconds, in place of the lead the screen's compositor is measured to take
+// (kernel/iokit.cpp, the display's frame info). -1: the measured one.
+extern int g_glass_lead_us;
+// --no-frame-pace: each swap's picture is shown as soon as the screen can, not at the refresh
+// the swap asks for (kernel/frame_pace.h).
+extern bool g_frame_pace;
+extern bool g_adaptive_phase;
+// --dynamic-island: the phone's device tree says it has a Dynamic Island (MobileGestalt's
+// DeviceSupportsDynamicIsland is IODeviceTree:/product's island-notch-location being nonzero),
+// so SpringBoard shows its own island in place of the notch.
+extern bool g_dynamic_island;
 
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.

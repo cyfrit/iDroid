@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 17:17:28 +0000
+Subject: [PATCH] Runtime: recheck texture reuse and stop before a make
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Use the lock that reserves the allocation number to pick up an exact idle block returned after first fit, or a newly stocked unit. Keep one take event and one block number. Preserve the normal driver path on a miss.
+
+Refs #5
+
+Combine Next #191 miss-window reuse with its necessary #248 stop-window correction. Keep the original allocation-number reservation and one take event. Add only a uniquely named test fixture helper rather than carrying unmerged #168 or #147 patches. Stop after the unlocked window returns Quiesced for every class/site before reserving a make.
+
+No local build or regression execution. Historical source evidence is
+reported separately; current-head checks are left to upstream CI.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+Original-source: FengQiuFQ/MapleDroid-Next#248, head 0c4a1996b81396e0c1f62c9ed94d9aef2a7c44c8
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 231 ++++++++++++++++++++--
+ 1 file changed, 213 insertions(+), 18 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..a7cfc9b35007c9757493d24730916b38bc33b6af 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -914,6 +914,80 @@
+     }
+ }
+ 
++/// The first fit missed. Return the matching block before reserving an allocation.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn texture_take_rechecks_before_a_foreground_make() {
++    let class = MemoryClass::Private;
++    for len in [ALLOCATION_LEN, 24_248_320] {
++        let pool = Pool::new(None, Counters::new(), 1, 16);
++        pool.stock_recheck_for_test(class, 1, len);
++        let old = pool.land_for_test(class, len).unwrap();
++        let previous = pool.counters.metrics().private_long_reuses;
++        let next = pool.lock().next_allocation;
++        let (_, align) = pool.shape(len, u64::MAX).unwrap();
++        let take = pool
++            .land(class, len, align, Site::TextureBlock, crate::host_time(), || {
++                std::thread::scope(|scope| {
++                    scope.spawn(|| pool.give_back(old));
++                });
++            })
++            .unwrap();
++        assert!(take.is_ok(), "unnecessary make for {len}");
++        let memory = take.ok().unwrap();
++        assert_eq!(pool.lock().next_allocation, next);
++        assert_ne!(old.id, memory.id);
++        assert_eq!(old.allocation, memory.allocation);
++        assert_eq!(memory.base(), 0);
++        assert_eq!(pool.events(), 2);
++        let metrics = pool.counters.metrics();
++        assert_eq!(metrics.takes.count, 2);
++        assert_eq!(metrics.take_lock_waits.count, 2);
++        assert_eq!(
++            metrics.private_long_reuses - previous,
++            u64::from(len > ALLOCATION_LEN)
++        );
++        assert_eq!(pool.counters.gauges().private_placed_bytes, len);
++        assert_eq!(pool.counters.gauges().private_idle_bytes, 0);
++        pool.give_back(memory);
++        assert_eq!(pool.counters.gauges().private_idle_bytes, len);
++    }
++}
++
++/// Stocking a unit need not wake the maker. A true miss still reserves just one number.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn texture_take_rechecks_stock_and_rejects_unavailable_blocks() {
++    let class = MemoryClass::Private;
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    let take = |len, between: &dyn Fn()| {
++        let (_, align) = pool.shape(len, u64::MAX).unwrap();
++        pool.land(class, len, align, Site::TextureBlock, crate::host_time(), between)
++            .unwrap()
++    };
++    let ready = take(ALLOCATION_LEN, &|| {
++        pool.stock_for_test(class, 1);
++        pool.lock().allocations[class.index()][0].ahead = true;
++    });
++    let unit = ready.ok().unwrap();
++    let metrics = pool.counters.metrics();
++    assert_eq!(metrics.texture_block_allocations.takes_ahead, 1);
++    assert_eq!(take(ALLOCATION_LEN, &|| {}).err().unwrap().allocation.get(), 2);
++    // Leave two idle units, enough bytes but the wrong length for a long take.
++    let long = take(24_248_320, &|| {
++        pool.give_back(unit);
++        pool.stock_for_test(class, 1);
++    });
++    assert_eq!(long.err().unwrap().allocation.get(), 4);
++    pool.stock_recheck_for_test(class, 1, 24_248_320);
++    let held = pool.land_for_test(class, 24_248_320).unwrap();
++    let previous = pool.counters.metrics().private_long_reuses;
++    pool.lock().find(class, held.memory).unwrap().spilled = true;
++    let retiring = take(24_248_320, &|| pool.give_back(held));
++    assert_eq!(retiring.err().unwrap().allocation.get(), 6);
++    assert_eq!(pool.counters.metrics().private_long_reuses, previous);
++}
++
+ /// What one allocation adds to its class's gauges ([`Pool::settle`]): its bytes where it is idle;
+ /// one where it holds a block; its bytes where it is a long allocation a later take reused; where
+ /// it holds a block and no texture block, its bytes, its blocks' bytes, and its bytes and one
+@@ -1458,6 +1532,14 @@
+     });
+ }
+ 
++/// Reserved under the pool lock, immediately before a foreground make.
++struct Make {
++    block: BlockId,
++    allocation: AllocationId,
++    freed_at: u64,
++    started: u64,
++}
++
+ /// What a block is: a range of an allocation.
+ #[derive(Clone, Copy)]
+ struct Carve {
+@@ -2181,11 +2263,11 @@
+     ) -> Result<Memory, Error> {
+         let started = crate::host_time();
+         let (len, align) = self.shape(len, max)?;
+-        let id = match self.land(class, len, align, site, started)? {
++        let make = match self.land(class, len, align, site, started, || {})? {
+             Ok(memory) => return Ok(memory),
+-            Err(id) => id,
++            Err(make) => make,
+         };
+-        let memory = self.own(core, class, len, align, id, site)?;
++        let memory = self.own(core, class, len, align, make, site)?;
+         let mut state = self.lock();
+         self.settle(&mut state, class);
+         self.wake(&mut state);
+@@ -2203,7 +2285,7 @@
+ 
+     /// The part of [`take`](Self::take) that needs no device: a block of `len` bytes at a multiple
+     /// of `align`, shaped, landed in the first free range that fits; else, where none does, the
+-    /// block's number, for the caller to make an allocation of its own.
++    /// block and allocation numbers, for the caller to make an allocation of its own.
+     ///
+     /// Err: [`Error::Quiesced`] once the pool is stopped.
+     fn land(
+@@ -2213,7 +2295,8 @@
+         align: u64,
+         site: Site,
+         started: u64,
+-    ) -> Result<Result<Memory, BlockId>, Error> {
++        after_miss: impl FnOnce(),
++    ) -> Result<Result<Memory, Make>, Error> {
+         let index = class.index();
+         let mut state = self.lock();
+         let locked = crate::host_time();
+@@ -2235,7 +2318,29 @@
+         let due = events >= self.due_events.load(Ordering::SeqCst);
+         let quiet = self.quiet.swap(false, Ordering::SeqCst);
+         let texture = matches!(site, Site::TextureBlock);
+-        if let Some((carve, idle_since, long, ahead)) = state.fit(class, len, align, texture) {
++        let mut fit = state.fit(class, len, align, texture);
++        let mut make_started = started;
++        if fit.is_none() {
++            let wakes = state.wakes;
++            drop(state);
++            after_miss();
++            make_started = crate::host_time();
++            // This is the lock make_allocation took for the allocation number. A give-back
++            // that emptied an allocation advanced wakes. The maker can also have stocked a
++            // unit without a wake. Reuse only what the ordinary first fit accepts now.
++            state = self.lock();
++            if state.stop {
++                return Err(Error::Quiesced);
++            }
++            if texture
++                && !state.unmapped
++                && state.shares[index].idle >= len
++                && (len == ALLOCATION_LEN || state.wakes != wakes)
++            {
++                fit = state.fit(class, len, align, texture);
++            }
++        }
++        if let Some((carve, idle_since, long, ahead)) = fit {
+             if ahead {
+                 self.counters.site_take_ahead(site, len);
+             }
+@@ -2262,7 +2367,12 @@
+                 false,
+             )));
+         }
+-        Ok(Err(id))
++        Ok(Err(Make {
++            block: id,
++            allocation: allocation_number(&mut state),
++            freed_at: state.freed_at[index],
++            started: make_started,
++        }))
+     }
+ 
+     /// For the instruction budget's tests: a take of `len` bytes of `class` that lands in the
+@@ -2274,7 +2384,7 @@
+             MemoryClass::Shared => Site::SharedTake,
+             MemoryClass::Private => Site::PrivateTake,
+         };
+-        self.land(class, len, align, site, crate::host_time())
++        self.land(class, len, align, site, crate::host_time(), || {})
+             .ok()?
+             .ok()
+     }
+@@ -2313,7 +2423,38 @@
+         self.settle(&mut state, class);
+     }
+ 
+-    /// Makes block `id` of `len` bytes at a multiple of `align` at the start of an allocation of
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn stock_recheck_for_test(&self, class: MemoryClass, count: u64, len: u64) {
++        use ash::vk::Handle;
++        let mut state = self.lock();
++        for _ in 0..count {
++            let id = allocation_number(&mut state);
++            state.push(Allocation {
++                id,
++                class,
++                memory: vk::DeviceMemory::from_raw(id.0),
++                buffer: vk::Buffer::from_raw(id.0),
++                address: id.0 * len,
++                len: len,
++                mapping: None,
++                device_local: true,
++                spilled: false,
++                free: Ranges::new(len),
++                live: 0,
++                placed: 0,
++                texture: false,
++                idle_since: self.stamp(),
++                wait: Wait::Progress(0),
++                made: (0, 0),
++                retiring: false,
++                reused: false,
++                ahead: false,
++            });
++        }
++        self.settle(&mut state, class);
++    }
++
++    /// Makes a block of `len` bytes at a multiple of `align` at the start of an allocation of
+     /// its own, of [`ALLOCATION_LEN`] or `len` where that is longer, whose rest later takes share,
+     /// counted at `site`; the consumer maps the allocation first.
+     fn own(
+@@ -2322,12 +2463,19 @@
+         class: MemoryClass,
+         len: u64,
+         align: u64,
+-        id: BlockId,
++        make: Make,
+         site: Site,
+     ) -> Result<Memory, Error> {
+-        let started = crate::host_time();
++        let started = make.started;
+         let length = len.max(ALLOCATION_LEN);
+-        let mut allocation = make_allocation(core, class, length, Some(site))?;
++        let mut allocation = make_allocation(
++            core,
++            class,
++            length,
++            Some(site),
++            make.allocation,
++            make.freed_at,
++        )?;
+         let made = crate::host_time();
+         allocation.made = (started, made.saturating_sub(started));
+         let bytes = allocation.len;
+@@ -2341,7 +2489,7 @@
+             return Err(Error::Limit(Limit::AllocationNotMapped { class, len }));
+         }
+         let base = allocation.free.take(len, align).unwrap_or(0);
+-        let memory = allocation.carve(base).block(id, class, len);
++        let memory = allocation.carve(base).block(make.block, class, len);
+         allocation.live = 1;
+         allocation.placed = len;
+         allocation.texture = matches!(site, Site::TextureBlock);
+@@ -2945,7 +3093,11 @@
+ /// limit refused it ([`Limit::HostMemory`]).
+ fn ahead(core: &Core, class: MemoryClass) -> Result<Allocation, Option<u64>> {
+     let started = crate::host_time();
+-    let mut allocation = match make_allocation(core, class, ALLOCATION_LEN, None) {
++    let (id, freed_at) = {
++        let mut state = core.pool.lock();
++        (allocation_number(&mut state), state.freed_at[class.index()])
++    };
++    let mut allocation = match make_allocation(core, class, ALLOCATION_LEN, None, id, freed_at) {
+         Ok(allocation) => allocation,
+         Err(Error::Limit(Limit::HostMemory { held, .. })) => return Err(Some(held)),
+         Err(_) => return Err(None),
+@@ -3759,12 +3911,10 @@
+     class: MemoryClass,
+     len: u64,
+     site: Option<Site>,
++    id: AllocationId,
++    freed_at: u64,
+ ) -> Result<Allocation, Error> {
+     let device = &core.device;
+-    let (id, freed_at) = {
+-        let mut state = core.pool.lock();
+-        (allocation_number(&mut state), state.freed_at[class.index()])
+-    };
+     let info = vk::BufferCreateInfo::default()
+         .size(len)
+         .usage(floor::BUFFER_USAGE)
+@@ -4737,3 +4887,48 @@
+         free_allocation(core, allocation);
+     }
+ }
++
++/// A stop in the unlocked miss window must not reserve a new allocation or reuse
++/// a block returned after the stop.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn a_pool_stop_in_the_miss_window_prevents_a_foreground_make() {
++    for class in MemoryClass::ALL {
++        for len in [ALLOCATION_LEN, 24_248_320] {
++            let sites: &[Site] = match class {
++                MemoryClass::Shared => &[Site::SharedTake],
++                MemoryClass::Private => &[Site::PrivateTake, Site::TextureBlock],
++            };
++            for &site in sites {
++                for returned in [false, true] {
++                    let pool = Pool::new(None, Counters::new(), 1, 16);
++                    let held = returned.then(|| {
++                        pool.stock_recheck_for_test(class, 1, len);
++                        pool.land_for_test(class, len).unwrap()
++                    });
++                    let next = pool.lock().next_allocation;
++                    let (_, align) = pool.shape(len, u64::MAX).unwrap();
++                    let result = pool.land(class, len, align, site, crate::host_time(), || {
++                        std::thread::scope(|scope| {
++                            scope.spawn(|| {
++                                pool.stop();
++                                if let Some(memory) = held {
++                                    pool.give_back(memory);
++                                }
++                            });
++                        });
++                    });
++                    assert!(matches!(result, Err(Error::Quiesced)));
++                    let state = pool.lock();
++                    assert_eq!(state.next_allocation, next);
++                    assert_eq!(
++                        state.shares[class.index()].idle,
++                        if returned { len } else { 0 }
++                    );
++                    assert_eq!(state.shares[class.index()].in_use, 0);
++                    assert_eq!(pool.counters.metrics().take_makes.count, 0);
++                }
++            }
++        }
++    }
++}

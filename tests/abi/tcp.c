@@ -64,10 +64,15 @@ int main(void) {
   info("TCP info on UDP", udp, tcp_info, 116);
   if (sendto(udp, "abc", 3, 0, sa, len) != 3 || sendto(udp, "defgh", 5, 0, sa, len) != 5) return 1;
   char buf[8];
+  // Loopback can deliver the datagrams separately. Wait for each without
+  // consuming it so SO_NREAD measures the packet at the head of the queue.
+  alarm(5);
   if (recv(udp, buf, 1, MSG_PEEK) != 1) return 1;
   number("UDP short buffer", udp, SOL_SOCKET, SO_NREAD, 1);
   number("UDP first packet", udp, SOL_SOCKET, SO_NREAD, 4);
   if (recv(udp, buf, 1, 0) != 1) return 1;
+  if (recv(udp, buf, 1, MSG_PEEK) != 1) return 1;
+  alarm(0);
   number("UDP second packet", udp, SOL_SOCKET, SO_NREAD, 4);
   close(udp);
 

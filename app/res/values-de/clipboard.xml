@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">Text an iOS senden</string>
+    <string name="clip_get">Text von iOS kopieren</string>
+    <string name="clip_send_mac">Android-Text in die Mac-Zwischenablage kopieren</string>
+    <string name="clip_get_mac">Mac-Text in die Android-Zwischenablage kopieren</string>
+    <string name="clip_ok">Text kopiert</string>
+    <string name="clip_failed">Kein Text oder Zwischenablage nicht verfügbar</string>
+    <string name="clip_long">Text überschreitet 4087 UTF-8-Bytes</string>
+    <string name="clip_long_mac">Text überschreitet 65.534 UTF-8-Bytes</string>
+    <string name="clip_title">Zwischenablage</string>
+    <string name="clip_detail">Überträgt Klartext über iDroid Assistant</string>
+</resources>

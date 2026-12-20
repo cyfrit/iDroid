@@ -11,9 +11,10 @@ import android.net.LocalSocketAddress;
 import android.os.BatteryManager;
 import android.os.Build;
 
-import java.io.IOException;
-import java.io.OutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -39,6 +40,7 @@ final class BatteryLink {
     private final java.util.LinkedHashSet<Integer> fresh = new java.util.LinkedHashSet<>();
     private LocalSocket socket;  // the connection, under `lock`
     private boolean started;
+    private int pokeGen;         // bumped on boot to wake reconnect backoff immediately
 
     private BatteryLink(Context c) {
         app = c;
@@ -55,6 +57,19 @@ final class BatteryLink {
     static synchronized void start(Context c) {
         if (instance == null) instance = new BatteryLink(c.getApplicationContext());
         instance.begin();
+    }
+
+    /** Wakes any reconnect backoff immediately when a new ikernel process starts. */
+    static void poke() {
+        BatteryLink link;
+        synchronized (BatteryLink.class) {
+            link = instance;
+        }
+        if (link == null) return;
+        synchronized (link.lock) {
+            link.pokeGen++;
+            link.lock.notifyAll();
+        }
     }
 
     /** A record of another type (its magic first, little-endian; kernel/hostlink.h) for ikernel. */
@@ -168,9 +183,11 @@ final class BatteryLink {
      */
     private void run() {
         Device device = null;
+        int attempt = 0;
         while (true) {
             java.io.ByteArrayOutputStream reports = new java.io.ByteArrayOutputStream();
             LocalSocket s;
+            int seenPoke;
             synchronized (lock) {
                 while (fresh.isEmpty()) {
                     try {
@@ -179,6 +196,7 @@ final class BatteryLink {
                         return;
                     }
                 }
+                seenPoke = pokeGen;
                 // The battery's first where it is among them (the map's order). Where the
                 // phone is goes to an iOS only (iPhone, iPad): never to a watch or a Mac this
                 // process connects to later, whose systems have no use for it.
@@ -206,12 +224,22 @@ final class BatteryLink {
                 OutputStream out = s.getOutputStream();
                 reports.writeTo(out);
                 out.flush();
+                attempt = 0;
             } catch (IOException e) {
                 lost(s);
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException x) {
-                    return;
+                long delayMs = BootWait.retryDelayMs(attempt++, 1000);
+                long deadline = System.nanoTime() + delayMs * 1_000_000L;
+                synchronized (lock) {
+                    while (pokeGen == seenPoke) {
+                        long leftNs = deadline - System.nanoTime();
+                        if (leftNs <= 0) break;
+                        try {
+                            lock.wait(leftNs / 1_000_000L, (int) (leftNs % 1_000_000L));
+                        } catch (InterruptedException x) {
+                            return;
+                        }
+                    }
+                    if (pokeGen != seenPoke) attempt = 0;
                 }
             }
         }
@@ -234,7 +262,8 @@ final class BatteryLink {
         // (a write to it would be lost without an error), and the next one is connected to.
         new Thread(() -> {
             try {
-                while (s.getInputStream().read() >= 0) {
+                InputStream in = new LocalSocketInput(s.getInputStream());
+                while (in.read() >= 0) {
                 }
             } catch (IOException ignored) {
             }
@@ -252,6 +281,8 @@ final class BatteryLink {
             lock.notifyAll();
         }
         if (s != null) {
+            try { s.shutdownInput(); } catch (IOException ignored) { }
+            try { s.shutdownOutput(); } catch (IOException ignored) { }
             try {
                 s.close();
             } catch (IOException ignored) {

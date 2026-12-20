@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: eepytofu <100450669+eepytofu@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 15:02:03 +0000
+Subject: [PATCH] air: recognize half4 mad from OpenGL ES video shaders
+
+iOS OpenGL ES video vertex shaders (such as NetEase Cloud Music's player)
+emit air.mad.v4f16 alongside air.mad.v3f16. Add four-lane half to
+MAD_TYPES; canonicalization already expands MathFn::Mad for any vector
+width into fmul and fadd.
+
+Upstream-Status: Pending
+Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
+---
+ .../src/intrinsics/families_tests.rs          |  2 +
+ .../metal2vulkan-air/src/intrinsics/math.rs   |  9 +++-
+ .../metal2vulkan-air/src/intrinsics/tests.rs  |  2 +-
+ crates/metal2vulkan/src/tests/engine_arith.rs | 46 +++++++++++++++++--
+ 4 files changed, 52 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-air/src/intrinsics/families_tests.rs b/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
+index 056299811dc47358d702f270bc6c43d1a3635f76..fcacaacd1de35399fa4932e54822d316e49b4e6c 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
+@@ -798,6 +798,8 @@ const OBSERVED: &[(&str, &str)] = &[
+     ("air.mad.f16", "f16 (f16, f16, f16)"),
+     // OpenGL ES RGB conversion on iOS.
+     ("air.mad.v3f16", "v3f16 (v3f16, v3f16, v3f16)"),
++    // OpenGL ES video shaders on iOS.
++    ("air.mad.v4f16", "v4f16 (v4f16, v4f16, v4f16)"),
+     // OpenCL C's vector data functions (the same compilers).
+     ("air.vload.global.v3i32", "v3i32 (i64, p1)"),
+     ("air.vload.constant.v16i8", "v16i8 (i64, p2)"),
+diff --git a/crates/metal2vulkan-air/src/intrinsics/math.rs b/crates/metal2vulkan-air/src/intrinsics/math.rs
+index fef5de67db45675e7a4e2473d3848686e987d4f3..20b53d71c78ffd847cad65814afbbedfdfd3276c 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/math.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
+@@ -71,8 +71,9 @@ pub(super) const OPENCL_STEMS: &[&str] = &[
+ 
+ /// The types of OpenCL C's `mad` that Apple's OpenCL compiler is measured to spell, as
+ /// `air.mad.<type>`: `float`, `float4` and `half` (module doc). The iOS GL generator
+-/// also emits a three-lane half multiply-add for RGB colour conversion, and a three-lane float
+-/// one in the shaders libmpv's OpenGL ES renderer compiles.
++/// also emits a three-lane half multiply-add for RGB colour conversion, a four-lane half
++/// one in OpenGL ES video shaders, and a three-lane float one in the shaders libmpv's
++/// OpenGL ES renderer compiles.
+ pub(super) const MAD_TYPES: &[NumTy] = &[
+     NumTy::scalar(Elem::F32),
+     NumTy {
+@@ -88,6 +89,10 @@ pub(super) const MAD_TYPES: &[NumTy] = &[
+         elem: Elem::F16,
+         lanes: 3,
+     },
++    NumTy {
++        elem: Elem::F16,
++        lanes: 4,
++    },
+ ];
+ 
+ /// A math function. Integer functions whose result depends on signedness carry the [`Sign`] the
+diff --git a/crates/metal2vulkan-air/src/intrinsics/tests.rs b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+index 1ff224bc6e1b3eb1164703d7405684e2e5af9a69..a28c451812199f6a6d8e10853c994362438df3c2 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -1370,6 +1370,7 @@ fn opencl_mad_decodes_in_its_measured_types_alone() {
+         ("air.mad.v4f32", Elem::F32, 4),
+         ("air.mad.f16", Elem::F16, 1),
+         ("air.mad.v3f16", Elem::F16, 3),
++        ("air.mad.v4f16", Elem::F16, 4),
+     ] {
+         let AirIntrinsic::Math(m) = air(name) else {
+             panic!("{name}");
+@@ -1383,7 +1384,6 @@ fn opencl_mad_decodes_in_its_measured_types_alone() {
+     for name in [
+         "air.mad.v2f32",      // not measured
+         "air.mad.v8f32",      // not measured
+-        "air.mad.v4f16",      // not measured
+         "air.mad.bf16",       // not measured
+         "air.mad.i32",        // float types only
+         "air.fast_mad.f32",   // no prefix
+diff --git a/crates/metal2vulkan/src/tests/engine_arith.rs b/crates/metal2vulkan/src/tests/engine_arith.rs
+index c46dfde4851f60441a0a3218c8187d8abc97cde8..f1b8875352280a211e61675424a51897de72d82e 100644
+--- a/crates/metal2vulkan/src/tests/engine_arith.rs
++++ b/crates/metal2vulkan/src/tests/engine_arith.rs
+@@ -1049,6 +1049,7 @@ declare i32 @air.pack.snorm.rgb10a2.v4f32(<4 x float>)
+ declare float @air.mad.f32(float, float, float)
+ declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>)
+ declare half @air.mad.f16(half, half, half)
++declare <4 x half> @air.mad.v4f16(<4 x half>, <4 x half>, <4 x half>)
+ ";
+ 
+ /// `%name` = an opaque `i64` with bits `v`: two opaque words ([`oi`]) put together.
+@@ -2602,14 +2603,15 @@ fn opcodes_without_names(words: &[u32]) -> Vec<u32> {
+     out
+ }
+ 
+-/// OpenCL C's `mad` (`air.mad.f32`, `air.mad.v4f32` and `air.mad.f16`, as Apple's OpenCL compiler
+-/// spells it) is its multiply and its addition, each rounded on its own, as the M3 Max answers it.
++/// OpenCL C's `mad` (`air.mad.f32`, `air.mad.v4f32`, `air.mad.f16`, and iOS GL's `air.mad.v4f16`)
++/// is its multiply and its addition, each rounded on its own, as the M3 Max answers it.
+ /// On every profile each kernel's module holds the instructions of its twin, the same operation
+ /// written as an `fmul` and an `fadd` without flags (the same opcodes in the same order), with the
+ /// same precision notes; a `float` product is an `OpFMul` and the sum an `OpFAdd`, each decorated
+ /// `NoContraction`, with no `Fma`; and the interpreter answers the probe's inputs as the M3 Max
+ /// did, 0 where the fused value is not: `(1 + 2^-12)^2 - (1 + 2^-11)` (`2^-24` fused) on `float`
+-/// and on each lane of `float4`, and `(1 + 2^-6)^2 - (1 + 2^-5)` (`2^-12` fused) on `half`.
++/// and on each lane of `float4`, and `(1 + 2^-6)^2 - (1 + 2^-5)` (`2^-12` fused) on `half` and on
++/// each lane of `half4`.
+ #[test]
+ fn opencl_mad_is_its_multiply_and_its_addition() {
+     let float_in = format!(
+@@ -2641,6 +2643,26 @@ fn opencl_mad_is_its_multiply_and_its_addition() {
+         ));
+     }
+     lanes.push_str("  %o0 = or i32 %w0, %w1\n  %o1 = or i32 %o0, %w2\n  %r = or i32 %o1, %w3\n");
++    let mut half_splats = String::new();
++    for v in ["ha", "hc"] {
++        let mut prev = "undef".to_string();
++        for lane in 0..4 {
++            half_splats.push_str(&format!(
++                "  %v{v}{lane} = insertelement <4 x half> {prev}, half %{v}, i32 {lane}\n"
++            ));
++            prev = format!("%v{v}{lane}");
++        }
++    }
++    let mut half_lanes = String::new();
++    for lane in 0..4 {
++        half_lanes.push_str(&format!(
++            "  %hx{lane} = extractelement <4 x half> %hv, i32 {lane}\n  %hb{lane} = bitcast half \
++             %hx{lane} to i16\n  %hw{lane} = zext i16 %hb{lane} to i32\n"
++        ));
++    }
++    half_lanes.push_str(
++        "  %ho0 = or i32 %hw0, %hw1\n  %ho1 = or i32 %ho0, %hw2\n  %r = or i32 %ho1, %hw3\n",
++    );
+     let kernel = |name: &'static str, body: String, float: bool| Kernel {
+         name,
+         body,
+@@ -2692,6 +2714,22 @@ fn opencl_mad_is_its_multiply_and_its_addition() {
+             ),
+             true,
+         ),
++        kernel(
++            "mad_v4f16",
++            format!(
++                "{half_in}{half_splats}  %hv = call <4 x half> @air.mad.v4f16(<4 x half> %vha3, \
++                 <4 x half> %vha3, <4 x half> %vhc3)\n{half_lanes}"
++            ),
++            false,
++        ),
++        kernel(
++            "mul_add_v4f16",
++            format!(
++                "{half_in}{half_splats}  %hp = fmul <4 x half> %vha3, %vha3\n  %hv = fadd <4 x \
++                 half> %hp, %vhc3\n{half_lanes}"
++            ),
++            false,
++        ),
+     ];
+     let Some(bitcode) = assemble("mad", &module(&ks)) else {
+         return;
+@@ -2720,7 +2758,7 @@ fn opencl_mad_is_its_multiply_and_its_addition() {
+                 khr.is_empty() && glsl_fma_results(&words).is_empty(),
+                 "{what}: fused"
+             );
+-            if mad.name != "mad_f16" {
++            if !mad.name.ends_with("f16") {
+                 let (muls, decorated) = results_and_no_contraction(&words, crate::spv::Op::FMul);
+                 let (adds, _) = results_and_no_contraction(&words, crate::spv::Op::FAdd);
+                 // Every fadd, the inputs' included, carries no flags.

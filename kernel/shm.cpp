@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "shm.h"
+#include "threads.h"
 
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -18,7 +19,6 @@
 
 #include "commpage.h"
 #include "log.h"
-#include "pal/pal.h"
 
 namespace idroid::shm {
 namespace {
@@ -29,7 +29,7 @@ namespace {
 constexpr uint64_t kArenaSize = 8ull << 30;  // virtual; pages are allocated on touch
 constexpr int kClasses = 16;                 // 32 << 0 .. 32 << 15 (1 MiB)
 // Low bit of Block::size on a queued large block marks that MADV_REMOVE already
-// punched its pages past the first 4 KiB header page back to zero holes.
+// punched its pages past the first host page back to zero holes.
 constexpr uint64_t kPunchedBit = 1;
 
 struct Block {  // header in front of every allocation
@@ -47,11 +47,11 @@ struct Header {
   uint64_t bump;  // offset of the first unused byte
   SizeClass classes[kClasses];
   Block* free_large;
-  void* roots[static_cast<size_t>(Root::kCount)];
 };
 
 Header* g_hdr;
 uint8_t* g_base;
+size_t g_page;
 
 int class_of(size_t n) {
   size_t c = 32;
@@ -69,6 +69,10 @@ constexpr uint32_t kWaiters = FUTEX_WAITERS, kTid = FUTEX_TID_MASK;
 constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
 
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
+
 // Process-local exit quiescing: bit 31 marks that a thread in this process is exiting;
 // the low 31 bits count threads currently inside an outermost shm::Lock acquisition or
 // critical section. Siblings already holding an outer lock are allowed nested shm::Locks
@@ -77,9 +81,46 @@ constexpr uint32_t kStopping = 1u << 31;
 constexpr uint32_t kActiveMask = kStopping - 1;
 constexpr int64_t kQuiesceTimeoutNs = 50ll * 1000 * 1000;
 
-std::atomic<uint32_t> g_quiesce{0};
-std::atomic<int> g_stopper_tid{0};
+struct alignas(64) QuiesceState {
+  std::atomic<uint32_t> quiesce{0};
+  std::atomic<int> stopper_tid{0};
+  // Non-zero once initialized in this process; MADV_WIPEONFORK zeroes it across any
+  // fork() or non-CLONE_VM clone(), automatically invalidating thread-local TID caches
+  // even when callers do not invoke reset_after_fork().
+  std::atomic<int> owner_pid{0};
+};
+
+QuiesceState g_quiesce_fallback;
+QuiesceState* g_q = &g_quiesce_fallback;
 thread_local uint32_t t_lock_depth = 0;
+thread_local int t_tid = 0;
+thread_local int t_pid = 0;
+
+int refresh_tid() {
+  const int tid = static_cast<int>(gettid());
+  if (g_q == &g_quiesce_fallback) return tid;
+  int qpid = g_q->owner_pid.load(std::memory_order_relaxed);
+  if (qpid == 0) {
+    const int pid = static_cast<int>(getpid());
+    int zero = 0;
+    if (g_q->owner_pid.compare_exchange_strong(zero, pid, std::memory_order_relaxed)) {
+      qpid = pid;
+    } else {
+      qpid = zero;
+    }
+  }
+  if (t_pid != 0 && t_pid != qpid) t_lock_depth = 0;
+  t_pid = qpid;
+  t_tid = tid;
+  return tid;
+}
+
+inline int cached_tid() {
+  const int qpid = g_q->owner_pid.load(std::memory_order_relaxed);
+  const int tid = t_tid;
+  if (__builtin_expect(tid != 0 && qpid != 0 && qpid == t_pid, 1)) return tid;
+  return refresh_tid();
+}
 
 [[noreturn]] void park_forever() {
   while (true) pause();
@@ -87,7 +128,7 @@ thread_local uint32_t t_lock_depth = 0;
 
 void wake_quiescer_if_low(uint32_t prev) {
   if ((prev & kActiveMask) <= 2) {
-    syscall(SYS_futex, &g_quiesce, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    syscall(SYS_futex, &g_q->quiesce, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
   }
 }
 
@@ -96,13 +137,13 @@ bool try_enter_lock(int tid, std::atomic<uint32_t>* relay_word = nullptr) {
     ++t_lock_depth;
     return true;
   }
-  uint32_t prev = g_quiesce.fetch_add(1, std::memory_order_acq_rel);
+  uint32_t prev = g_q->quiesce.fetch_add(1, std::memory_order_acq_rel);
   if (__builtin_expect((prev & kStopping) != 0, 0)) {
-    if (tid != g_stopper_tid.load(std::memory_order_acquire)) {
-      // Relay a consumed FUTEX_WAKE while still counted in g_quiesce so quiesce_others()
+    if (tid != g_q->stopper_tid.load(std::memory_order_acquire)) {
+      // Relay a consumed FUTEX_WAKE while still counted in g_q->quiesce so quiesce_others()
       // cannot return and let _exit() terminate this thread before the wake is delivered.
       if (relay_word) syscall(SYS_futex, relay_word, FUTEX_WAKE, 1, nullptr, nullptr, 0);
-      uint32_t before = g_quiesce.fetch_sub(1, std::memory_order_acq_rel);
+      uint32_t before = g_q->quiesce.fetch_sub(1, std::memory_order_acq_rel);
       wake_quiescer_if_low(before);
       return false;
     }
@@ -113,9 +154,9 @@ bool try_enter_lock(int tid, std::atomic<uint32_t>* relay_word = nullptr) {
 
 bool leave_outer_lock() {
   t_lock_depth = 0;
-  uint32_t prev = g_quiesce.fetch_sub(1, std::memory_order_acq_rel);
+  uint32_t prev = g_q->quiesce.fetch_sub(1, std::memory_order_acq_rel);
   if (__builtin_expect((prev & kStopping) != 0, 0)) {
-    if (gettid() != g_stopper_tid.load(std::memory_order_acquire)) {
+    if (cached_tid() != g_q->stopper_tid.load(std::memory_order_acquire)) {
       wake_quiescer_if_low(prev);
       return true;
     }
@@ -123,15 +164,32 @@ bool leave_outer_lock() {
   return false;
 }
 
-inline uint64_t ticks() { return pal::virtual_counter(); }
+inline uint64_t ticks() {
+  uint64_t t;
+  asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+  return t;
+}
 inline uint64_t tick_rate() { return commpage::host_frequency(); }
 
-bool thread_alive(uint32_t tid) { return pal::thread_alive(tid); }
+// Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";
+// a zombie (a main thread that ended, a process nobody has reaped yet) holds nothing.
+bool thread_alive(uint32_t tid) {
+  char path[40], buf[256];
+  snprintf(path, sizeof path, "/proc/%u/stat", tid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return errno != ENOENT && errno != ESRCH;  // cannot tell: assume it runs
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = 0;
+  const char* paren = strrchr(buf, ')');
+  return !(paren && paren[1] == ' ' && (paren[2] == 'Z' || paren[2] == 'X'));
+}
 
 }  // namespace
 
 void Lock::lock() {
-  const int tid_i = gettid();
+  const int tid_i = cached_tid();
   const uint32_t tid = static_cast<uint32_t>(tid_i);
   if (!try_enter_lock(tid_i)) park_forever();
   bool waited = false, looked = false;
@@ -153,7 +211,7 @@ void Lock::lock() {
       }();
       uint64_t t0 = ticks();
       do {
-        pal::cpu_relax();
+        asm volatile("yield");
         v = s_.load(std::memory_order_relaxed);
       } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
       continue;
@@ -163,10 +221,10 @@ void Lock::lock() {
       v |= kWaiters;
     }
     // While waiting on an outermost lock this thread holds no shm::Lock yet: drop out of
-    // g_quiesce across FUTEX_WAIT so an exiting sibling does not wait on a lock held by
+    // g_q->quiesce across FUTEX_WAIT so an exiting sibling does not wait on a lock held by
     // another process, then re-enter (or park) before trying to take or recover s_.
     const bool drop_quiesce = (t_lock_depth == 1) &&
-                              tid_i != g_stopper_tid.load(std::memory_order_acquire);
+                              tid_i != g_q->stopper_tid.load(std::memory_order_acquire);
     if (drop_quiesce && leave_outer_lock()) park_forever();
     struct timespec ts = {0, kOwnerCheckNs};
     long r = syscall(SYS_futex, &s_, FUTEX_WAIT, v, &ts, nullptr, 0);
@@ -199,7 +257,7 @@ void Lock::unlock() {
 }
 
 QuiesceGuard::QuiesceGuard() {
-  if (!try_enter_lock(gettid())) park_forever();
+  if (!try_enter_lock(cached_tid())) park_forever();
 }
 
 QuiesceGuard::~QuiesceGuard() {
@@ -213,15 +271,15 @@ QuiesceGuard::~QuiesceGuard() {
 }
 
 void quiesce_others() {
-  const int tid = gettid();
+  const int tid = cached_tid();
   int none = 0;
-  if (!g_stopper_tid.compare_exchange_strong(none, tid, std::memory_order_acq_rel)) {
+  if (!g_q->stopper_tid.compare_exchange_strong(none, tid, std::memory_order_acq_rel)) {
     if (none != tid) {
       if (t_lock_depth == 0) park_forever();
       return;
     }
   }
-  uint32_t v = g_quiesce.fetch_or(kStopping, std::memory_order_acq_rel) | kStopping;
+  uint32_t v = g_q->quiesce.fetch_or(kStopping, std::memory_order_acq_rel) | kStopping;
   const uint32_t self_active = t_lock_depth > 0 ? 1u : 0u;
   if ((v & kActiveMask) <= self_active) return;
 
@@ -241,16 +299,21 @@ void quiesce_others() {
     if (rem_ns <= 0) break;
     struct timespec ts{static_cast<time_t>(rem_ns / 1000000000LL),
                        static_cast<long>(rem_ns % 1000000000LL)};
-    long r = syscall(SYS_futex, &g_quiesce, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
+    long r = syscall(SYS_futex, &g_q->quiesce, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
     if (r < 0 && errno == ETIMEDOUT) break;
-    v = g_quiesce.load(std::memory_order_acquire);
+    v = g_q->quiesce.load(std::memory_order_acquire);
   }
 }
 
+void clear_tid_cache() { t_tid = 0; }
+
 void reset_after_fork() {
-  g_quiesce.store(0, std::memory_order_relaxed);
-  g_stopper_tid.store(0, std::memory_order_relaxed);
+  g_q->quiesce.store(0, std::memory_order_relaxed);
+  g_q->stopper_tid.store(0, std::memory_order_relaxed);
+  g_q->owner_pid.store(0, std::memory_order_relaxed);
   t_lock_depth = 0;
+  t_tid = 0;
+  t_pid = 0;
 }
 
 void futex_wake_one(std::atomic<uint32_t>* w) {
@@ -266,7 +329,7 @@ void wake_all(std::atomic<uint32_t>* w) {
   futex_wake_all(w);
 }
 
-bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* interrupted) {
+bool wait_raw(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* interrupted) {
   struct timespec ts, *tp = nullptr;
   if (timeout_ns >= 0) {
     ts = {static_cast<time_t>(timeout_ns / 1000000000), static_cast<long>(timeout_ns % 1000000000)};
@@ -277,39 +340,45 @@ bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* i
   return !(r < 0 && errno == ETIMEDOUT);
 }
 
+bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* interrupted) {
+  threads::BlockingGuard bg;
+  return wait_raw(w, expect, timeout_ns, interrupted);
+}
+
 void init() {
-  void* p = pal::shm_map_arena(kArenaSize, true);
-  if (!p) fatal("shared arena: pal::shm_map_arena failed");
+  // Arena reclamation follows host pages, independently of the guest granule.
+  const long page = sysconf(_SC_PAGESIZE);
+  if (page < 4096 || (page & (page - 1))) fatal("shared arena: bad host page size");
+  g_page = static_cast<size_t>(page);
+  // Keep per-process quiesce atomics on a MADV_WIPEONFORK page so launchd's worker
+  // threads do not take COW page faults + TLB shootdowns after every fork().
+  void* qp = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (qp != MAP_FAILED) {
+    if (madvise(qp, 4096, MADV_WIPEONFORK) == 0) {
+      g_q = new (qp) QuiesceState();
+    } else {
+      munmap(qp, 4096);
+    }
+  }
+  int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-shared", 1 /*MFD_CLOEXEC*/));
+  if (fd < 0 || ftruncate(fd, static_cast<off_t>(kArenaSize)) != 0) fatal("shared arena: memfd");
+  void* p = mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
+  if (p == MAP_FAILED) fatal("shared arena: mmap");
+  close(fd);
   g_base = static_cast<uint8_t*>(p);
   g_hdr = reinterpret_cast<Header*>(g_base);
   new (g_hdr) Header();
-  memset(g_hdr->roots, 0, sizeof(g_hdr->roots));
   g_hdr->bump = (sizeof(Header) + 63) & ~63ull;
-}
-
-void attach_child() {
-  void* p = pal::shm_map_arena(kArenaSize, false);
-  if (!p) fatal("shared arena: attach_child failed");
-  g_base = static_cast<uint8_t*>(p);
-  g_hdr = reinterpret_cast<Header*>(g_base);
-}
-
-void set_root(Root slot, void* ptr) {
-  if (g_hdr) g_hdr->roots[static_cast<size_t>(slot)] = ptr;
-}
-
-void* get_root(Root slot) {
-  return g_hdr ? g_hdr->roots[static_cast<size_t>(slot)] : nullptr;
 }
 
 namespace {
 
 void* alloc_impl(size_t n, bool zero_fill) {
-  if (n > SIZE_MAX - sizeof(Block) - 4096) fatal("shared arena allocation overflow");
+  if (n > kArenaSize - sizeof(Block)) fatal("shared arena allocation overflow");
   int c = class_of(n + sizeof(Block));
   Block* b = nullptr;
   bool fresh = false;    // fresh arena memory is already zero (memfd pages)
-  bool punched = false;  // MADV_REMOVE already cleared pages >= 4096 of a reused large block
+  bool punched = false;  // MADV_REMOVE already cleared the tail of a reused large block
   if (c >= 0) {
     uint64_t size = 32ull << c;
     {
@@ -325,7 +394,6 @@ void* alloc_impl(size_t n, bool zero_fill) {
       if (g_hdr->bump + total > kArenaSize) total = size;
       if (g_hdr->bump + total <= kArenaSize) {
         uint64_t off = g_hdr->bump;
-        if (!pal::shm_ensure_committed(g_base + off, total)) fatal("shared arena commit failed");
         g_hdr->bump += total;
         b = reinterpret_cast<Block*>(g_base + off);
         b->size = size;
@@ -357,7 +425,8 @@ void* alloc_impl(size_t n, bool zero_fill) {
     b->size = size;
   } else {
     Hold h(g_hdr->lock);
-    uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
+    const uint64_t mask = g_page - 1;
+    uint64_t size = (n + sizeof(Block) + mask) & ~mask;
     Block** prev = &g_hdr->free_large;
     for (b = g_hdr->free_large; b; prev = &b->next, b = b->next) {
       if ((b->size & ~kPunchedBit) == size) {
@@ -368,9 +437,8 @@ void* alloc_impl(size_t n, bool zero_fill) {
     }
     if (!b) {
       fresh = true;
-      g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
+      g_hdr->bump = (g_hdr->bump + mask) & ~mask;
       if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
-      if (!pal::shm_ensure_committed(g_base + g_hdr->bump, size)) fatal("shared arena commit failed");
       b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
       g_hdr->bump += size;
     }
@@ -382,8 +450,8 @@ void* alloc_impl(size_t n, bool zero_fill) {
   void* r = b + 1;
   if (zero_fill && !fresh && n > 0) {
     if (punched) {
-      constexpr size_t kHeadZero = 4096 - sizeof(Block);
-      memset(r, 0, n < kHeadZero ? n : kHeadZero);
+      const size_t head = g_page - sizeof(Block);
+      memset(r, 0, n < head ? n : head);
     } else {
       memset(r, 0, n);
     }
@@ -398,7 +466,9 @@ void* alloc_raw(size_t n) { return alloc_impl(n, false); }
 
 void zero(void* p, size_t len) {
   uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + len;
-  uintptr_t pa = (a + 4095) & ~uintptr_t{4095}, pe = e & ~uintptr_t{4095};
+  // The kernel rounds the end up. Only discard pages wholly inside [a, e).
+  const uintptr_t mask = g_page - 1;
+  uintptr_t pa = (a + mask) & ~mask, pe = e & ~mask;
   if (pe <= pa) { memset(p, 0, len); return; }
   memset(p, 0, pa - a);
   if (madvise(reinterpret_cast<void*>(pa), pe - pa, MADV_REMOVE) != 0)
@@ -414,8 +484,8 @@ void free(void* p) {
   // Give a large block's pages back to the memfd (before the lock: it is still the
   // caller's alone); the block stays reusable without re-faulting zeroed pages.
   bool punched = false;
-  if (!small && b->size > 4096) {
-    punched = madvise(reinterpret_cast<uint8_t*>(b) + 4096, b->size - 4096, MADV_REMOVE) == 0;
+  if (!small && b->size > g_page) {
+    punched = madvise(reinterpret_cast<uint8_t*>(b) + g_page, b->size - g_page, MADV_REMOVE) == 0;
   }
   if (small) {
     Hold h(g_hdr->classes[c].lock);

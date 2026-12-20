@@ -1,0 +1,5 @@
+read of 0x8: signal=11 at the address=1 resumed=1
+write to a read-only page: signal=10 at the address=1 resumed=1
+read of 0x8 again: signal=11 at the address=1 resumed=1
+read of a page just unmapped: signal=11 at the address=1 resumed=1
+end: reached

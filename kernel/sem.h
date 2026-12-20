@@ -8,8 +8,8 @@
 
 namespace idroid::sem {
 
-// Takes one from *value, sleeping while it is zero (sem_wait).
-void wait(std::atomic<uint32_t>* value);
+// Takes one from *value (sem_wait), or returns EINTR on thread termination.
+int wait(std::atomic<uint32_t>* value);
 
 // Takes one if *value is not zero; darwin::EAGAIN_ when it is (sem_trywait).
 int trywait(std::atomic<uint32_t>* value);

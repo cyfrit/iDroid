@@ -133,6 +133,7 @@ final class HapticLink implements Closeable {
                     else if (System.currentTimeMillis() > deadline) return;
                 }
                 int timeout = detector != null ? (detector.active() ? STOPPED_MS : -1) : 200;
+                if (detector != null && detector.awaitingAttack()) timeout = 16; // three 256-frame cycles
                 if (Os.poll(new StructPollfd[] {poll}, timeout) == 0) {
                     if (detector != null) detector.end();
                     continue;
@@ -182,6 +183,11 @@ final class HapticLink implements Closeable {
                     if (!closed) target = ready;
                 }
             });
+        }
+
+        @Override
+        public synchronized boolean separateAttacks() {
+            return target != null && target.separateAttacks();
         }
 
         private synchronized void dispatch(Runnable action, boolean sustain) {

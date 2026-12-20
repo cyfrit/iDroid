@@ -1,0 +1,24 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="phone_display">Màn hình</string>
+    <string name="display_next_boot">Áp dụng ở lần khởi động iPhone tiếp theo.</string>
+    <string name="phone_zoom">Kích thước giao diện</string>
+    <string name="phone_quality">Chất lượng kết xuất</string>
+    <string name="phone_quality_no_clock">không có đồng hồ trên thanh trạng thái</string>
+    <string name="phone_pixel_perfect">Hiển thị chuẩn điểm ảnh</string>
+    <string name="phone_pixel_perfect_detail">Căn giữa màn hình iPhone tỉ lệ 1:1 với viền đen khi đủ chỗ. Thu nhỏ để vừa với cửa sổ nhỏ hơn.</string>
+    <string name="phone_points">Rộng %1$d pt · ít point hơn sẽ phóng to giao diện</string>
+    <string name="phone_points_native">Rộng %1$d pt · khớp độ phân giải màn hình này ở 3×</string>
+    <string name="phone_points_auto">Tự động · %1$d pt (%2$s ở %3$d×, vừa màn hình)</string>
+    <string name="phone_points_auto_native">Tự động · %1$d pt (%2$s ở %3$d×, gốc 1:1)</string>
+    <string name="phone_points_auto_min">Tự động · %1$d pt (%2$s ở %3$d×, chiều rộng nhỏ nhất)</string>
+    <string name="phone_points_auto_fallback">Tự động · %1$d pt (%2$s ở %3$d×)</string>
+    <string name="phone_points_auto_cpu">Tự động · %1$d pt (%2$s ở 2× CPU)</string>
+    <string name="phone_next_boot">Đã lưu. Buộc dừng iDroid trong cài đặt ứng dụng Android rồi mở lại để áp dụng. Mặc định là 390 pt ở 3×.</string>
+    <string name="phone_quality_auto">Tự động · 2× khi bật Tiết kiệm pin Android lúc khởi động, ngược lại 3×</string>
+    <string name="settings_dynamic_island">Dynamic Island</string>
+    <string name="settings_dynamic_island_off">Tắt</string>
+    <string name="settings_dynamic_island_activities">Khi có Live Activities</string>
+    <string name="settings_dynamic_island_always">Luôn bật</string>
+    <string name="settings_dynamic_island_detail">iOS hiển thị Dynamic Island riêng ở vị trí tai thỏ iPhone 14, tỉ lệ theo giao diện. Khi có Live Activities, island chỉ hiện khi có hoạt động đang chạy; Luôn bật sẽ hiện cả viên thuốc khi chờ như trên iPhone. Áp dụng ở lần khởi động iPhone tiếp theo.</string>
+</resources>

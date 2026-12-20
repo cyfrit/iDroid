@@ -1,0 +1,25 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="nav_wifi">Cài đặt Wi-Fi</string>
+    <string name="nav_location">Cài đặt vị trí</string>
+    <string name="nav_switch">Chuyển hệ thống</string>
+    <string name="nav_restart">Nhấn giữ để khởi động lại iOS</string>
+    <string name="nav_unavailable">Phím tắt không khả dụng</string>
+    <string name="nav_control">Control Center</string>
+    <string name="nav_offline">Ngoại tuyến</string>
+    <string name="nav_mobile">Di động</string>
+    <string name="nav_ethernet">Ethernet</string>
+    <string name="nav_network">Mạng</string>
+    <string name="nav_online">Trực tuyến</string>
+    <string name="nav_limited">Chưa xác minh</string>
+    <string name="nav_enable_assist">Bật AssistiveTouch trên iOS</string>
+    <string name="nav_control_hint">Chạm để mở Control Center, nhấn giữ để mở Notification Center</string>
+    <string name="nav_title">Thao tác nhanh hệ thống khách</string>
+    <string name="nav_detail">AssistiveTouch, Wi-Fi, vị trí và điều khiển hệ thống khách</string>
+    <string name="nav_button">Nút thao tác nhanh nổi</string>
+    <string name="nav_button_detail">Chạm để mở thao tác nhanh. Nhấn giữ để về Màn hình chính iOS. Kéo để di chuyển nút.</string>
+    <string name="nav_confirm_restart">Khởi động lại hệ thống iOS hiện tại?</string>
+    <string name="nav_back">Quay lại</string>
+    <string name="nav_switcher">Chuyển ứng dụng</string>
+    <string name="nav_output">Đầu ra âm thanh Android</string>
+</resources>

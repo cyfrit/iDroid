@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="panel_brightness">iDroid-Helligkeit</string>
+    <string name="panel_brightness_follow">Systemhelligkeit folgen</string>
+    <string name="panel_guest">Gast-Helligkeit verwenden</string>
+    <string name="panel_guest_detail">Verwendet bei laufendem Gast den Regler im Kontrollzentrum statt der Einstellungen oben. Wirkt nur auf dieses Fenster.</string>
+</resources>

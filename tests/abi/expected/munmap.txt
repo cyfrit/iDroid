@@ -1,0 +1,10 @@
+length 0: r=-1 errno=22
+still mapped after length 0: exit 0
+length 0 at no address: r=-1 errno=22
+an address off the page: r=-1 errno=22
+still mapped after that: exit 0
+one byte: r=0 errno=0
+the page of that byte: signal 11
+the same page again: r=0 errno=0
+the rest: r=0 errno=0
+end: reached

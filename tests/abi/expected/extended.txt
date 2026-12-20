@@ -1,0 +1,21 @@
+mkdir_extended, no filesec: r=0 errno=0
+its mode: dir 755, the caller's: yes
+mkdir_extended, an existing name: r=-1 errno=17
+mkdir_extended, a filesec without an ACL: r=0 errno=0
+its mode under umask 022: dir 755, the caller's: yes
+mkdir_extended, an empty ACL: r=0 errno=0
+mkdir_extended, another magic: r=-1 errno=22
+mkdir_extended, another magic, an existing name: r=-1 errno=22
+not made with another magic: errno=2
+mkdir_extended, 129 entries: r=-1 errno=22
+mkdir_extended, a filesec that cannot be read: r=-1 errno=14
+mkfifo_extended, no filesec: r=0 errno=0
+the fifo's mode: fifo 644, the caller's: yes
+mkfifo_extended, a filesec without an ACL: r=0 errno=0
+mkfifo_extended, another magic: r=-1 errno=22
+umask_extended's old mask: 22
+and the mask it set: 27
+umask_extended with a filesec, its old mask: 22
+umask_extended, another magic, its old mask: 22
+the mask after another magic: 77
+end: reached

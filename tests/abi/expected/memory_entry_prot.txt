@@ -1,0 +1,29 @@
+create rw: 0
+rw entry mapped rw: 0
+rw entry mapped for writing: 0
+ro from mapping: 0
+ro entry mapped rw: 17
+ro entry mapped r max rw: 17
+ro entry mapped r: 0
+ro mapping sees the write: 1
+ro view of rw parent: 0
+ro view mapped rw: 17
+rw view of ro parent: 2
+ro entry mapped r max rw masked: 0
+ro entry mapped rw masked: 0
+ro entry mapped rw masked max only: 17
+masked rw view of ro parent: 0
+masked view mapped rw: 17
+masked view mapped r: 0
+ro entry mapped x masked, max x masked: kr=0 read ok write faults
+ro entry mapped x masked, max r: kr=0 read faults write faults
+ro entry mapped x, max r: kr=0 read faults write faults
+ro entry mapped x, max x masked: kr=17
+ro entry mapped none, max r: kr=0 read faults write faults
+rw entry mapped none, max rw: kr=0 read faults write faults
+rw entry mapped wx masked, max rwx masked: kr=0 read ok write ok
+ro entry mapped r, max r: kr=0 read ok write faults
+create r: 0
+r entry mapped rw: 17
+r entry mapped r: 0
+end: reached

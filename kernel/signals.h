@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <pthread.h>
 
@@ -11,6 +12,21 @@ struct IdroidCpuEngine;
 #endif
 
 namespace idroid {
+
+// Darwin arm64 siginfo_t, bsd/sys/signal.h. Shared by signal delivery and waitid.
+struct DarwinSigInfo {
+  int32_t signo;
+  int32_t err;
+  int32_t code;
+  int32_t pid;
+  uint32_t uid;
+  int32_t status;
+  uint64_t addr;
+  uint64_t value;
+  int64_t band;
+  uint64_t pad[7];
+};
+static_assert(sizeof(DarwinSigInfo) == 104);
 
 // At the base of every guest thread's 256 KiB-aligned alternate signal stack.
 // [base, base + kAltStackOffset) sits below sigaltstack so signals can never overwrite
@@ -66,6 +82,20 @@ struct ThreadHost {
 #if !defined(__aarch64__)
   IdroidCpuEngine* cpu_engine;
 #endif
+  // Mach thread_terminate: 1 asked (the thread ends where a suspended one would stand, unless
+  // the caller takes it back), 2 the thread is ending. A futex word.
+  int32_t terminating;
+  // Started for a pthread (bsdthread_create, or a workqueue thread): XNU's thread_terminate
+  // refuses it (KERN_DENIED). A thread of no pthread (thread_create_running's) and the main
+  // thread can be ended.
+  int32_t pthread_made;
+  // Published during interruptible kernel futex waits (location wait and blocked Mach sends)
+  // so signal delivery winning the race before FUTEX_WAIT invalidates the expected sequence.
+  std::atomic<uint32_t>* location_wait;
+  // Per-thread QoS / Mach policy state (qos_nice.h) and cached host nice delta.
+  uint32_t qos_policy_state;
+  int32_t nice_delta;
+  int32_t nice_lock;
 };
 #if defined(__aarch64__)
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
@@ -91,11 +121,25 @@ static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
 ThreadHost* thread_prepare();
 // Whether thread_suspend_port / thread_resume_port can find this thread (the table holds 1024).
 bool thread_registered(const ThreadHost* th);
+// One live thread as task_threads sees it: copies, so that nothing points into a thread's block
+// once the list is returned.
+struct LiveThread {
+  uint32_t port;  // the name the thread knows its port by
+  uint64_t key;   // the stable IPC key of that port
+};
+// The threads of this process that can run guest code and have a port, at most `max`, for Mach
+// task_threads. The caller makes the send rights from the keys; a thread that ended since is
+// then simply not found by thread_info and the like.
+uint32_t live_threads(LiveThread* out, uint32_t max);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
 void threads_retired_reset();  // in a forked child
 ThreadHost* current_thread();  // valid inside the signal handler
+ThreadHost* self_thread();     // valid on any host thread after thread_prepare
+// Invokes `fn` on the live thread of this task named by `port` (holding retired-thread
+// teardown while looking up a peer so its ThreadHost and host_tid stay live).
+bool thread_with_port(uint32_t port, void (*fn)(ThreadHost* th, void* ctx), void* ctx);
 
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).
@@ -109,8 +153,25 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // call's guest registers and stops where the call returns to guest code, so it never stops
 // inside the kernel holding a lock.
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
+// thread_terminate's: as kSuspendSignal, and without SA_RESTART, so a wait the thread is
+// blocked in inside a system call ends (the waits that would take a message or an event look
+// at thread_ending() before they do).
+inline constexpr int kTerminateSignal = 62;
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
+// Mach thread_terminate on a thread of this process. As XNU, the thread's blocked wait is
+// interrupted and it ends on its way back to user mode; another thread has stopped (it runs
+// no more guest code and takes nothing more) before this returns KERN_SUCCESS, the caller's
+// own ends after this call. KERN_TERMINATED if it is ending already, KERN_DENIED for a
+// pthread's thread (as XNU), and KERN_FAILURE, with nothing changed, if it did not stop in a
+// second (a wait that does not end when interrupted).
+int thread_terminate_port(uint32_t port);
+// This thread is being ended by thread_terminate: a wait should end without taking anything.
+bool thread_ending();
+// Safe points in host waits that do not return through call_leave.
+void end_if_terminating();
+// Request termination of all other guest threads. True once none remain.
+bool stop_exec_siblings();
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 // `out` (room for `*count` words); `*count` becomes the words written.
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
@@ -169,7 +230,9 @@ void install_seccomp();
 
 // regs: x0..x7, sp, pc, x18
 extern "C" void idroid_enter_guest_regs(const uint64_t* regs) __attribute__((noreturn));
-// Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S on arm64).
+// state: arm_thread_state64 (x0..x28, fp, lr, sp, pc, cpsr); x16 carries the branch to pc
+extern "C" void idroid_enter_guest_state(const uint64_t* state) __attribute__((noreturn));
+// Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S).
 extern "C" void idroid_fast_svc_entry();
 // Userspace svc dispatch (called by entry.S on arm64 and arch_x86_64.cpp on x86-64).
 extern "C" void idroid_fast_svc_dispatch(idroid::ThreadHost* th, idroid::GuestContext* uc);

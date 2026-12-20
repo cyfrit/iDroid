@@ -8,16 +8,16 @@ import (
 )
 
 // coreCode is what one processor core makes of PACGA for the operands every core was given, or
-// that it traps on the instruction.
+// that it traps on the instruction. A core is listed once for each child that asked it.
 type coreCode struct {
 	cpu   int
 	code  uint64
 	traps bool
 }
 
-// coresDiffer reports whether a thread that moves between these cores can meet two answers: two
-// codes, or a code here and a trap there (ikernel then computes it, with another key). Where all
-// of them trap there is one answer, ikernel's.
+// coresDiffer reports whether code can meet two answers as it moves between these cores, or as
+// one thread checks what another made: two codes, or a code here and a trap there (ikernel then
+// computes it, with another key). Where all of them trap there is one answer, ikernel's.
 func coresDiffer(cores []coreCode) bool {
 	for _, c := range cores {
 		if c.traps != cores[0].traps || !c.traps && c.code != cores[0].code {

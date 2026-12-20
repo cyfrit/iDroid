@@ -218,6 +218,8 @@ static void arena_free(Block* a) {
 typedef struct Instance {
     VkInstance handle;
     PFN_vkGetInstanceProcAddr gipa;
+    int has_adapted;       // -1: unprobed, 0: no adapted physical device, 1: has adapted device
+    int has_maleoon_caps;  // 1 if a verified Maleoon 920 physical device is present on this instance
     PFN_vkDestroyInstance DestroyInstance;
     PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices;
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties;
@@ -234,7 +236,9 @@ typedef struct Physical {
     VkPhysicalDevice handle;
     uint32_t api;  // the driver's own
     int adapted;
-    int int64;  // shaderInt64 reported for the driver, which does not report it
+    int int64;                 // shaderInt64 reported for the driver, which does not report it
+    int strip_dyn_index_caps;  // strip OpCapability *ArrayDynamicIndexing (28..31) in SPIR-V
+    int np_interp_offset;      // lower InterpolateAtOffset of NoPerspective inputs in SPIR-V
     // The device extensions the driver lists.
     VkExtensionProperties* exts;
     uint32_t next;
@@ -1887,17 +1891,289 @@ static uint32_t* rewrite_spirv(const uint32_t* in, size_t words, size_t* out_wor
     return out;
 }
 
+static inline int is_dyn_index_cap(uint32_t cap) {
+    // 28=UniformBufferArrayDynamicIndexing, 29=SampledImageArrayDynamicIndexing,
+    // 30=StorageBufferArrayDynamicIndexing, 31=StorageImageArrayDynamicIndexing
+    return cap >= 28 && cap <= 31;
+}
+
+// Strip OpCapability *ArrayDynamicIndexing (28..31) from the SPIR-V capability section.
+// Returns a newly allocated buffer and its word count, or NULL if no stripping is needed.
+static uint32_t* strip_dyn_index_caps_spirv(const uint32_t* src, size_t nwords, size_t* out_words) {
+    if (!src || nwords < 5 || src[0] != 0x07230203u) return NULL;
+    int has_bad = 0;
+    for (size_t i = 5; i < nwords; ) {
+        uint32_t wc = src[i] >> 16;
+        uint32_t op = src[i] & 0xffff;
+        if (wc == 0 || i + wc > nwords) return NULL;
+        if (op == 17 && wc == 2 && is_dyn_index_cap(src[i + 1])) {
+            has_bad = 1;
+            break;
+        }
+        // Capabilities appear only at the top of the module (before OpExtension/OpMemoryModel).
+        if (op != 17) break;
+        i += wc;
+    }
+    if (!has_bad) return NULL;
+    uint32_t* dst = malloc(nwords * 4);
+    if (!dst) return NULL;
+    memcpy(dst, src, 20);
+    size_t o = 5, i = 5;
+    while (i < nwords) {
+        uint32_t wc = src[i] >> 16;
+        uint32_t op = src[i] & 0xffff;
+        if (wc == 0 || i + wc > nwords) break;
+        if (op != 17) break;
+        if (wc == 2 && is_dyn_index_cap(src[i + 1])) {
+            i += wc;
+            continue;
+        }
+        memcpy(dst + o, src + i, wc * 4);
+        o += wc;
+        i += wc;
+    }
+    if (i < nwords) {
+        memcpy(dst + o, src + i, (nwords - i) * 4);
+        o += nwords - i;
+    }
+    *out_words = o;
+    return dst;
+}
+
+// The Maleoon 920 driver 0xfc9172c4 gets GLSL.std.450 InterpolateAtOffset of a NoPerspective
+// input wrong: its compiler faults (SIGSEGV in vkCreateGraphicsPipelines) where only some of the
+// result's components are used (Skia's MSAA coverage shaders, through metal2vulkan, take .w
+// alone), and where it compiles, the value is not the screen-linear one (13 off in 100 in a
+// test triangle with unequal w). A NoPerspective value is linear in window coordinates, so its
+// value at the pixel centre plus `offset` is exactly
+//     v + dFdx(v) * o.x + dFdy(v) * o.y,   o = (0.5 - fract(FragCoord.xy)) + offset
+// where v is the input as loaded, interpolated where FragCoord says the invocation is (the
+// pixel centre, or the sample with sample shading). Each such InterpolateAtOffset of a 32-bit
+// float input decorated NoPerspective (on its variable), and neither Centroid nor Sample (loaded
+// elsewhere than FragCoord says), is rewritten to that, a FragCoord input
+// added where the module has none. Returns a malloc'd copy, or NULL where nothing applies.
+static uint32_t* lower_np_interpolate_at_offset(const uint32_t* in, size_t words, size_t* out_words) {
+    enum {
+        OP_EXT_INST_IMPORT = 11,
+        OP_EXT_INST = 12,
+        OP_ENTRY_POINT = 15,
+        OP_TYPE_FLOAT = 22,
+        OP_TYPE_VECTOR = 23,
+        OP_TYPE_POINTER = 32,
+        OP_CONSTANT = 43,
+        OP_CONSTANT_COMPOSITE = 44,
+        OP_FUNCTION = 54,
+        OP_LOAD = 61,
+        OP_ACCESS_CHAIN = 65,
+        OP_IN_BOUNDS_ACCESS_CHAIN = 66,
+        OP_DECORATE = 71,
+        OP_VECTOR_SHUFFLE = 79,
+        OP_COMPOSITE_EXTRACT = 81,
+        OP_FADD = 129,
+        OP_FSUB = 131,
+        OP_FMUL = 133,
+        OP_VECTOR_TIMES_SCALAR = 142,
+        OP_DPDX = 207,
+        OP_DPDY = 208,
+        DEC_BUILTIN = 11,
+        DEC_NO_PERSPECTIVE = 13,
+        DEC_CENTROID = 16,
+        DEC_SAMPLE = 17,
+        BUILTIN_FRAG_COORD = 15,
+        STORAGE_INPUT = 1,
+        MODEL_FRAGMENT = 4,
+        GLSL_FRACT = 10,
+        GLSL_INTERPOLATE_AT_OFFSET = 78,
+    };
+    if (!in || words < 5 || in[0] != 0x07230203u) return NULL;
+    const uint32_t bound = in[3];
+    // Per id: what the rewrite asks of it.
+    enum { NOPERSP = 1, FLOAT32 = 2, VEC_F32 = 4, ELSEWHERE = 8 };
+    uint8_t* flags = calloc(bound, 1);
+    uint32_t* base = calloc(bound, sizeof *base);  // a pointer's variable
+    if (!flags || !base) goto none;
+    uint32_t glsl = 0, f32 = 0, v2 = 0, v4 = 0, in_v4 = 0, frag_coord = 0, half = 0;
+    size_t first_decorate = 0, first_function = 0, sites = 0;
+    for (size_t i = 5; i < words;) {
+        uint32_t n = in[i] >> 16, op = in[i] & 0xffff;
+        if (!n || i + n > words) goto none;
+        const uint32_t* w = in + i;
+        switch (op) {
+            case OP_EXT_INST_IMPORT:
+                if (n >= 3 && spirv_string_eq(w + 2, n - 2, "GLSL.std.450")) glsl = w[1];
+                break;
+            case OP_TYPE_FLOAT:
+                if (n == 3 && w[1] < bound && w[2] == 32) {
+                    flags[w[1]] |= FLOAT32;
+                    if (!f32) f32 = w[1];
+                }
+                break;
+            case OP_TYPE_VECTOR:
+                if (n == 4 && w[1] < bound && w[2] < bound && (flags[w[2]] & FLOAT32)) {
+                    flags[w[1]] |= VEC_F32;
+                    if (w[3] == 2 && !v2) v2 = w[1];
+                    if (w[3] == 4 && !v4) v4 = w[1];
+                }
+                break;
+            case OP_TYPE_POINTER:
+                if (n == 4 && w[2] == STORAGE_INPUT && v4 && w[3] == v4 && !in_v4) in_v4 = w[1];
+                break;
+            case OP_CONSTANT:
+                if (n == 4 && f32 && w[1] == f32 && w[3] == 0x3f000000u && !half) half = w[2];
+                break;
+            case OP_DECORATE:
+                if (!first_decorate) first_decorate = i;
+                if (n >= 3 && w[1] < bound && w[2] == DEC_NO_PERSPECTIVE) flags[w[1]] |= NOPERSP;
+                // Centroid or Sample: loaded where FragCoord does not say, so not rewritten.
+                if (n >= 3 && w[1] < bound && (w[2] == DEC_CENTROID || w[2] == DEC_SAMPLE)) flags[w[1]] |= ELSEWHERE;
+                if (n == 4 && w[2] == DEC_BUILTIN && w[3] == BUILTIN_FRAG_COORD) frag_coord = w[1];
+                break;
+            case OP_FUNCTION:
+                if (!first_function) first_function = i;
+                break;
+            case OP_VARIABLE:
+                if (n >= 4 && w[2] < bound) base[w[2]] = w[2];
+                break;
+            case OP_ACCESS_CHAIN:
+            case OP_IN_BOUNDS_ACCESS_CHAIN:
+                if (n >= 4 && w[2] < bound && w[3] < bound) base[w[2]] = base[w[3]];
+                break;
+            case OP_EXT_INST:
+                if (n == 7 && glsl && w[3] == glsl && w[4] == GLSL_INTERPOLATE_AT_OFFSET && w[1] < bound &&
+                    w[5] < bound && base[w[5]] && (flags[base[w[5]]] & (NOPERSP | ELSEWHERE)) == NOPERSP &&
+                    ((flags[w[1]] & FLOAT32) || (flags[w[1]] & VEC_F32)))
+                    sites++;
+                break;
+        }
+        i += n;
+    }
+    if (!sites || !first_decorate || !first_function || !f32) goto none;
+    // The words this adds: declarations, the FragCoord decoration and interface entries, and per
+    // site 16 instructions in place of one of 7 words.
+    uint32_t next = bound;
+    const uint32_t new_v2 = v2 ? 0 : next++, new_v4 = v4 ? 0 : next++;
+    if (new_v2) v2 = new_v2;
+    if (new_v4) v4 = new_v4;
+    const uint32_t new_frag_coord = frag_coord ? 0 : next++;
+    if (new_frag_coord) frag_coord = new_frag_coord;
+    // An existing FragCoord brings its pointer type; a new one may need it declared.
+    const uint32_t new_in_v4 = new_frag_coord && !in_v4 ? next++ : 0;
+    if (new_in_v4) in_v4 = new_in_v4;
+    const uint32_t new_half = half ? 0 : next++;
+    if (new_half) half = new_half;
+    const uint32_t half2 = next++;
+    size_t cap = words + 64 + sites * 96;
+    for (size_t i = 5; i < words; i += in[i] >> 16)
+        if ((in[i] & 0xffff) == OP_ENTRY_POINT) cap++;
+    uint32_t* out = malloc(cap * 4);
+    if (!out) goto none;
+    memcpy(out, in, 20);
+    size_t o = 5;
+#define EMIT(...)                                                   \
+    do {                                                            \
+        const uint32_t e_[] = {__VA_ARGS__};                        \
+        out[o] = (uint32_t)(sizeof e_ / 4) << 16 | e_[0];           \
+        memcpy(out + o + 1, e_ + 1, sizeof e_ - 4);                 \
+        o += sizeof e_ / 4;                                         \
+    } while (0)
+    for (size_t i = 5; i < words;) {
+        uint32_t n = in[i] >> 16, op = in[i] & 0xffff;
+        const uint32_t* w = in + i;
+        if (i == first_decorate && new_frag_coord)
+            EMIT(OP_DECORATE, frag_coord, DEC_BUILTIN, BUILTIN_FRAG_COORD);
+        if (i == first_function) {
+            if (new_v2) EMIT(OP_TYPE_VECTOR, v2, f32, 2);
+            if (new_v4) EMIT(OP_TYPE_VECTOR, v4, f32, 4);
+            if (new_in_v4) EMIT(OP_TYPE_POINTER, in_v4, STORAGE_INPUT, v4);
+            if (new_half) EMIT(OP_CONSTANT, f32, half, 0x3f000000u);
+            EMIT(OP_CONSTANT_COMPOSITE, v2, half2, half, half);
+            if (new_frag_coord) EMIT(OP_VARIABLE, in_v4, frag_coord, STORAGE_INPUT);
+        }
+        if (op == OP_ENTRY_POINT && n >= 4 && w[1] == MODEL_FRAGMENT) {
+            // The interface follows the name; FragCoord joins it where it is not listed.
+            size_t name = 3;
+            while (name < n && memchr(w + name, 0, 4) == NULL) name++;
+            int listed = 0;
+            for (size_t k = name + 1; k < n; k++) listed |= w[k] == frag_coord;
+            memcpy(out + o, w, n * 4);
+            if (!listed) {
+                out[o] += 1u << 16;
+                out[o + n] = frag_coord;
+                o++;
+            }
+            o += n;
+            i += n;
+            continue;
+        }
+        if (op == OP_EXT_INST && n == 7 && w[3] == glsl && w[4] == GLSL_INTERPOLATE_AT_OFFSET &&
+            w[1] < bound && w[5] < bound && base[w[5]] && (flags[base[w[5]]] & (NOPERSP | ELSEWHERE)) == NOPERSP &&
+            ((flags[w[1]] & FLOAT32) || (flags[w[1]] & VEC_F32))) {
+            const uint32_t type = w[1], result = w[2], pointer = w[5], offset = w[6];
+            const uint32_t fc = next++, xy = next++, fr = next++, centre = next++, off = next++,
+                           ox = next++, oy = next++, v = next++, dx = next++, dy = next++, ax = next++,
+                           ay = next++, sum = next++;
+            const uint32_t scale = (flags[type] & VEC_F32) ? OP_VECTOR_TIMES_SCALAR : OP_FMUL;
+            EMIT(OP_LOAD, v4, fc, frag_coord);
+            EMIT(OP_VECTOR_SHUFFLE, v2, xy, fc, fc, 0, 1);
+            EMIT(OP_EXT_INST, v2, fr, glsl, GLSL_FRACT, xy);
+            EMIT(OP_FSUB, v2, centre, half2, fr);
+            EMIT(OP_FADD, v2, off, centre, offset);
+            EMIT(OP_COMPOSITE_EXTRACT, f32, ox, off, 0);
+            EMIT(OP_COMPOSITE_EXTRACT, f32, oy, off, 1);
+            EMIT(OP_LOAD, type, v, pointer);
+            EMIT(OP_DPDX, type, dx, v);
+            EMIT(OP_DPDY, type, dy, v);
+            EMIT(scale, type, ax, dx, ox);
+            EMIT(scale, type, ay, dy, oy);
+            EMIT(OP_FADD, type, sum, v, ax);
+            EMIT(OP_FADD, type, result, sum, ay);
+            i += n;
+            continue;
+        }
+        memcpy(out + o, w, n * 4);
+        o += n;
+        i += n;
+    }
+#undef EMIT
+    out[3] = next;
+    free(flags);
+    free(base);
+    *out_words = o;
+    return out;
+none:
+    free(flags);
+    free(base);
+    return NULL;
+}
+
 static VkResult VKAPI_CALL CreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo* info,
                                               const VkAllocationCallbacks* a, VkShaderModule* out) {
     Device* d = device_of(dev);
     size_t words = 0;
-    uint32_t* code = rewrite_spirv(info->pCode, info->codeSize / 4, &words, d->workgroup_zero);
+    uint32_t* code = NULL;
+    if (d->physical->adapted) {
+        code = rewrite_spirv(info->pCode, info->codeSize / 4, &words, d->workgroup_zero);
+    } else if (info && info->pCode && (info->codeSize & 3) == 0) {
+        if (d->physical->strip_dyn_index_caps)
+            code = strip_dyn_index_caps_spirv(info->pCode, info->codeSize / 4, &words);
+        if (d->physical->np_interp_offset) {
+            size_t lowered_words = 0;
+            uint32_t* lowered = lower_np_interpolate_at_offset(code ? code : info->pCode,
+                                                               code ? words : info->codeSize / 4,
+                                                               &lowered_words);
+            if (lowered) {
+                free(code);
+                code = lowered;
+                words = lowered_words;
+            }
+        }
+    }
     if (!code) return d->CreateShaderModule(dev, info, a, out);
     VkShaderModuleCreateInfo c = *info;
     c.pCode = code;
     c.codeSize = words * 4;
     VkResult r = d->CreateShaderModule(dev, &c, a, out);
-    if (r != VK_SUCCESS) say("a shader as SPIR-V 1.4: vkCreateShaderModule %d", r);
+    if (r != VK_SUCCESS && d->physical->adapted) say("a shader as SPIR-V 1.4: vkCreateShaderModule %d", r);
     free(code);
     return r;
 }
@@ -1933,6 +2209,17 @@ static int verified_arm_int64_driver(const VkPhysicalDeviceProperties* props) {
            props->driverVersion == (38u << 22); /* r38p0 = 159383552 */
 }
 
+// Maleoon 920 driver 0xfc9172c4 (Huawei Kirin T92, Vulkan 1.3.275) executes 64-bit integer
+// arithmetic in SPIR-V without advertising shaderInt64, and its shader compiler rejects the
+// four OpCapability *ArrayDynamicIndexing words (28..31) while compiling and running the
+// same shaders cleanly once those capability declarations are omitted.
+// Its InterpolateAtOffset of NoPerspective inputs is lowered (lower_np_interpolate_at_offset).
+static int verified_maleoon_driver(const VkPhysicalDeviceProperties* props) {
+    return props->vendorID == 0x19e5 /* Huawei/HiSilicon */ &&
+           strcmp(props->deviceName, "Maleoon 920") == 0 &&
+           props->driverVersion == 0xfc9172c4u;
+}
+
 // The adapter relies on Vulkan 1.1 core queries. Leave newer APIs and other variants alone.
 static int adaptable_api(uint32_t api) {
     return api >= VK_API_VERSION_1_1 && api < VK_API_VERSION_1_3;
@@ -1951,7 +2238,9 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     p->exts = calloc(p->next + 1, sizeof *p->exts);
     in->EnumerateDeviceExtensionProperties(pd, NULL, &p->next, p->exts);
     p->adapted = enabled() && adaptable_api(p->api);
-    if (p->adapted && verified_arm_int64_driver(&props)) {
+    if (p->adapted) __atomic_store_n(&in->has_adapted, 1, __ATOMIC_RELEASE);
+    const int maleoon = enabled() && verified_maleoon_driver(&props);
+    if ((p->adapted && verified_arm_int64_driver(&props)) || maleoon) {
         VkPhysicalDeviceFeatures f;
         PFN_vkGetPhysicalDeviceFeatures get =
             (PFN_vkGetPhysicalDeviceFeatures)in->gipa(in->handle, "vkGetPhysicalDeviceFeatures");
@@ -1960,6 +2249,14 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
         if (p->int64)
             say("shaderInt64 reported: verified %s driver 0x%x runs 64-bit integers it does not report",
                 props.deviceName, props.driverVersion);
+    }
+    if (maleoon) {
+        p->strip_dyn_index_caps = 1;
+        p->np_interp_offset = 1;
+        __atomic_store_n(&in->has_maleoon_caps, 1, __ATOMIC_RELEASE);
+        say("SPIR-V *ArrayDynamicIndexing capability strip and NoPerspective InterpolateAtOffset "
+            "lowering active for %s driver 0x%x",
+            props.deviceName, props.driverVersion);
     }
     if (p->adapted)
         say("%s: Vulkan %u.%u.%u, shown as 1.3", props.deviceName, VK_API_VERSION_MAJOR(p->api),
@@ -2153,6 +2450,7 @@ static void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysica
     int a = adapted(pd, &p);
     if (!a) {
         p->instance->GetPhysicalDeviceFeatures2(pd, out);
+        if (p->int64) out->features.shaderInt64 = VK_TRUE;
         return;
     }
     static const VkStructureType core[] = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -2441,6 +2739,9 @@ static PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice dev, const char*
     if (d->physical->adapted)
         for (size_t i = 0; i < sizeof device_entries / sizeof *device_entries; i++)
             if (!strcmp(name, device_entries[i].name)) return device_entries[i].fn;
+    if (!d->physical->adapted && (d->physical->strip_dyn_index_caps || d->physical->np_interp_offset) &&
+        !strcmp(name, "vkCreateShaderModule"))
+        return (PFN_vkVoidFunction)CreateShaderModule;
     return d->physical->adapted ? driver_fn(d, name) : d->gdpa(dev, name);
 }
 
@@ -2457,12 +2758,36 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
     int a = adapted(pd, &p);
     Instance* in = p->instance;
     if (!a) {
-        VkResult r = in->CreateDevice(pd, info, alloc, out);
+        VkDeviceCreateInfo c = *info;
+        VkPhysicalDeviceFeatures features;
+        VkPhysicalDeviceFeatures2 features2;
+        Header* f2_prev = NULL;
+        Header* f2_orig = NULL;
+        if (p->int64) {
+            if (c.pEnabledFeatures) {
+                features = *c.pEnabledFeatures;
+                features.shaderInt64 = VK_FALSE;
+                c.pEnabledFeatures = &features;
+            }
+            for (Header* h = (Header*)c.pNext; h; f2_prev = h, h = h->pNext) {
+                if (h->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                    f2_orig = h;
+                    features2 = *(VkPhysicalDeviceFeatures2*)h;
+                    features2.features.shaderInt64 = VK_FALSE;
+                    if (f2_prev) f2_prev->pNext = &features2;
+                    else c.pNext = &features2;
+                    break;
+                }
+            }
+        }
+        VkResult r = in->CreateDevice(pd, &c, alloc, out);
+        if (f2_orig && f2_prev) f2_prev->pNext = f2_orig;
         if (r == VK_SUCCESS) {
             Device* d = calloc(1, sizeof *d);
             d->handle = *out;
             d->physical = p;
             d->gdpa = (PFN_vkGetDeviceProcAddr)in->gipa(in->handle, "vkGetDeviceProcAddr");
+            d->CreateShaderModule = (PFN_vkCreateShaderModule)d->gdpa(*out, "vkCreateShaderModule");
             map_put(&devices, H(*out), d);
         }
         return r;
@@ -2646,6 +2971,7 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
 static VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
                                           const VkAllocationCallbacks* a, VkInstance* out);
 
+static int instance_has_adapted(Instance* in);
 static PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance inst, const char* name);
 
 static void VKAPI_CALL DestroyInstance(VkInstance inst, const VkAllocationCallbacks* a) {
@@ -2664,6 +2990,7 @@ static VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     Instance* in = calloc(1, sizeof *in);
     in->handle = *out;
     in->gipa = next_gipa;
+    in->has_adapted = -1;
 #define I(n) in->n = (PFN_vk##n)next_gipa(*out, "vk" #n)
     I(DestroyInstance);
     I(EnumeratePhysicalDevices);
@@ -2675,6 +3002,12 @@ static VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     I(CreateDevice);
     I(GetDeviceProcAddr);
 #undef I
+    if (instance_has_adapted(in) < 0) {
+        if (in->DestroyInstance) in->DestroyInstance(*out, a);
+        free(in);
+        *out = VK_NULL_HANDLE;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     map_put(&instances, H(*out), in);
     return r;
 }
@@ -2699,13 +3032,73 @@ static const Entry instance_entries[] = {
 };
 #undef E
 
+static int instance_has_adapted(Instance* in) {
+    int v = __atomic_load_n(&in->has_adapted, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    if (!enabled()) {
+        int expected = -1;
+        __atomic_compare_exchange_n(&in->has_adapted, &expected, 0, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE);
+        return __atomic_load_n(&in->has_adapted, __ATOMIC_ACQUIRE) > 0;
+    }
+    if (!in->EnumeratePhysicalDevices || !in->GetPhysicalDeviceProperties) return -1;
+    int probed = 0;
+    int found = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t count = 0;
+        VkResult r = in->EnumeratePhysicalDevices(in->handle, &count, NULL);
+        if (r != VK_SUCCESS) break;
+        if (count == 0) {
+            probed = 1;
+            break;
+        }
+        VkPhysicalDevice* pds = calloc(count, sizeof *pds);
+        if (!pds) break;
+        r = in->EnumeratePhysicalDevices(in->handle, &count, pds);
+        if (r == VK_SUCCESS) {
+            for (uint32_t i = 0; i < count; i++) {
+                VkPhysicalDeviceProperties props;
+                in->GetPhysicalDeviceProperties(pds[i], &props);
+                if (adaptable_api(props.apiVersion)) found = 1;
+                if (verified_maleoon_driver(&props))
+                    __atomic_store_n(&in->has_maleoon_caps, 1, __ATOMIC_RELEASE);
+            }
+            free(pds);
+            probed = 1;
+            break;
+        }
+        free(pds);
+        if (r != VK_INCOMPLETE) break;
+    }
+    if (!probed) return -1;
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(&in->has_adapted, &expected, found, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        return expected;
+    return found;
+}
+
 static PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance inst, const char* name) {
     for (size_t i = 0; i < sizeof instance_entries / sizeof *instance_entries; i++)
         if (!strcmp(name, instance_entries[i].name)) return instance_entries[i].fn;
-    // A device-level function asked of the instance: ours where we have one.
-    if (inst)
-        for (size_t i = 0; i < sizeof device_entries / sizeof *device_entries; i++)
-            if (!strcmp(name, device_entries[i].name)) return device_entries[i].fn;
+    // A device-level function asked of the instance: ours where an instance has an adapted
+    // physical device, so entirely unadapted Vulkan 1.3 instances receive the driver's own.
+    if (inst) {
+        for (size_t i = 0; i < sizeof device_entries / sizeof *device_entries; i++) {
+            if (!strcmp(name, device_entries[i].name)) {
+                Instance* in = map_get(&instances, H(inst));
+                if (in) {
+                    int adapted = instance_has_adapted(in);
+                    if (adapted > 0) return device_entries[i].fn;
+                    if (adapted < 0) return NULL;
+                    if (!strcmp(name, "vkCreateShaderModule") &&
+                        __atomic_load_n(&in->has_maleoon_caps, __ATOMIC_ACQUIRE))
+                        return (PFN_vkVoidFunction)CreateShaderModule;
+                }
+                break;
+            }
+        }
+    }
     PFN_vkVoidFunction f = next_gipa(inst, name);
     if (!f && inst && !strcmp(name, "vkGetPhysicalDeviceToolProperties"))
         f = next_gipa(inst, "vkGetPhysicalDeviceToolPropertiesEXT");

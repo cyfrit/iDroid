@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tamim468 <Tamim468@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:50:09 +0300
+Subject: [PATCH] 16-bit storage buffer access leaves the floor: Adreno 6xx
+ under Turnip is above it
+
+Turnip on an Adreno 6xx (a619, a640) reports no storageBuffer16BitAccess, so the floor
+refused the device even with 8-bit access already optional (storageBuffer8BitAccess). The
+translator has the form without it: it declares no 16-bit view of a unit, sub-word loads
+join their 32-bit word, and a sub-word store is an atomic AND then OR of the word
+(narrow_views_are_declared_where_the_profile_accesses_the_unit).
+
+The feature moves from REQUIRED to OPTIONAL, enabled where the device reports it, as the
+8-bit one is. The floor's tests, README tables, runtime-floor profile and the device
+description tests follow.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Signed-off-by: Tamim468 <Tamim468@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md          |  2 +-
+ crates/metal2vulkan-runtime/src/floor.rs       |  7 +++++--
+ crates/metal2vulkan-runtime/src/tests/floor.rs | 17 ++++++++++-------
+ .../profiles/runtime-floor.json                |  1 -
+ .../src/device/tests/description.rs            |  2 +-
+ .../metal2vulkan/src/device/tests/profile.rs   |  1 +
+ crates/metal2vulkan/src/tests/engine_access.rs | 18 ++++++------------
+ .../regen_device_profiles.py                   |  2 +-
+ 8 files changed, 25 insertions(+), 25 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 9cbd2207ad651bba035c2b7a507cba3db1e5ccfe..53578e41af297ccc48b16b0304a40e24cefa6b40 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8418,7 +8418,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `shaderImageGatherExtended` | `VkPhysicalDeviceFeatures` | a gather at an offset the shader computes; Vulkan 1.4 requires it |
+ | `shaderInt16` | `VkPhysicalDeviceFeatures` | `short` and `ushort` in shaders |
+ | `shaderInt8` | `VkPhysicalDeviceVulkan12Features` | `char` and `uchar` in shaders |
+-| `storageBuffer16BitAccess` | `VkPhysicalDeviceVulkan11Features` | 16-bit values in buffers |
+ | `scalarBlockLayout` | `VkPhysicalDeviceVulkan12Features` | buffer and push-constant blocks laid out as Metal lays them, where std430 cannot |
+ | `uniformBufferStandardLayout` | `VkPhysicalDeviceVulkan12Features` | uniform blocks in std430 layout |
+ | `vulkanMemoryModel` | `VkPhysicalDeviceVulkan12Features` | the translator's atomics and barriers |
+@@ -8795,6 +8794,7 @@ The other six are one feature each:
+ | `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | unowned texture slots use native null descriptors where enabled. Otherwise shader-side occupancy checks guard reads and writes; updates to the bitset precede the submission on the runtime queue. |
+ | `robustImageAccess2` | `VkPhysicalDeviceRobustness2FeaturesEXT` | an image read or fetch out of range, past the view's levels included, answering Metal's texel (zero, alpha 1 for a format without alpha), with no check in the shader; where it is false, the translator emits an in-shader bounds check |
+ | `storageBuffer8BitAccess` | `VkPhysicalDeviceVulkan12Features` | 8-bit values in storage buffers and device addresses: narrow 8-bit loads and stores where enabled; where it is false, the translator lowers 8-bit buffer accesses to 32-bit word loads and masked atomic stores |
++| `storageBuffer16BitAccess` | `VkPhysicalDeviceVulkan11Features` | 16-bit values in storage buffers: narrow 16-bit loads and stores where enabled; where not, the translator joins sub-word loads from 32-bit words and stores through an atomic AND and OR of the word (Adreno 6xx under Turnip) |
+ 
+ `sparseBinding` (`VkPhysicalDeviceFeatures`) chooses no form: device creation enables it only
+ where the device offers imports over several dma-bufs (`Device::import_dma_bufs`, Imported
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index db98fca6860abde682c437b76edd390149323b6d..f1affea99ed24dee9b2fb47f385a820d554a416c 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -792,13 +792,12 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // A gather at an offset the shader computes, as Metal's `gather` takes one. Vulkan 1.4
+     // requires it of every device.
+     feature!(core.shader_image_gather_extended => ShaderImageGatherExtended),
+-    // The translator's shaders: 8-, 16- and 64-bit integers, 16-bit values in buffers,
++    // The translator's shaders: 8-, 16- and 64-bit integers,
+     // scalar and std430 layout of buffer, uniform and push-constant blocks, and the Vulkan memory
+     // model with device scope for atomics and barriers. Threadgroup memory is implicitly laid
+     // out (plain arrays and scalars), which needs no feature.
+     feature!(core.shader_int16 => ShaderInt16),
+     feature!(vulkan12.shader_int8 => ShaderInt8),
+-    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
+     feature!(vulkan12.scalar_block_layout => ScalarBlockLayout),
+     feature!(vulkan12.uniform_buffer_standard_layout => UniformBufferStandardLayout),
+     feature!(vulkan12.vulkan_memory_model => VulkanMemoryModel),
+@@ -945,6 +944,10 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+     // reported; elsewhere the translator lowers 8-bit buffer accesses to 32-bit word loads and
+     // masked atomic stores (Adreno 6xx under Turnip).
+     feature!(vulkan12.storage_buffer8_bit_access => StorageBuffer8BitAccess),
++    // 16-bit values in storage buffers: narrow 16-bit loads and stores where reported; elsewhere
++    // the translator joins sub-word loads from 32-bit words and stores through an atomic AND and
++    // OR of the word (Adreno 6xx under Turnip).
++    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
+ ];
+ 
+ /// The feature device creation enables where the device reports it, for a render pipeline's logic
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 2fc42f453a4ac3a1af43b54c9638b5df55b405a5..44b21500f9cb751c7aa9163c43dc4ba056b35c9b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -95,7 +95,6 @@ pub(super) fn at_the_floor() -> Queried {
+     features.vulkan12.shader_output_layer = vk::TRUE;
+     features.core.shader_int16 = vk::TRUE;
+     features.vulkan12.shader_int8 = vk::TRUE;
+-    features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
+     features.vulkan12.scalar_block_layout = vk::TRUE;
+     features.vulkan12.uniform_buffer_standard_layout = vk::TRUE;
+     features.vulkan12.vulkan_memory_model = vk::TRUE;
+@@ -533,7 +532,7 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 57] = [
++    let cases: [(Clear, Missing); 56] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -638,10 +637,6 @@ fn each_missing_feature_is_named() {
+             |f| f.vulkan12.shader_int8 = vk::FALSE,
+             feature(V12, "shaderInt8"),
+         ),
+-        (
+-            |f| f.vulkan11.storage_buffer16_bit_access = vk::FALSE,
+-            feature(V11, "storageBuffer16BitAccess"),
+-        ),
+         (
+             |f| f.vulkan12.scalar_block_layout = vk::FALSE,
+             feature(V12, "scalarBlockLayout"),
+@@ -2247,7 +2242,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
+ #[test]
+ fn the_optional_features_decide_the_capabilities() {
+     type Set = fn(&mut Features);
+-    let cases: [(Set, &str); 11] = [
++    let cases: [(Set, &str); 12] = [
+         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
+         (
+             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
+@@ -2289,6 +2284,10 @@ fn the_optional_features_decide_the_capabilities() {
+             |f| f.vulkan12.storage_buffer8_bit_access = vk::TRUE,
+             "storage_buffer8_bit_access",
+         ),
++        (
++            |f| f.vulkan11.storage_buffer16_bit_access = vk::TRUE,
++            "storage_buffer16_bit_access",
++        ),
+     ];
+     assert_eq!(
+         cases.len(),
+@@ -2323,6 +2322,10 @@ fn the_optional_features_decide_the_capabilities() {
+                 "storage_buffer8_bit_access",
+                 capabilities.features.vulkan12.storage_buffer8_bit_access == vk::TRUE,
+             ),
++            (
++                "storage_buffer16_bit_access",
++                capabilities.features.vulkan11.storage_buffer16_bit_access == vk::TRUE,
++            ),
+         ];
+         for (name, value) in answers {
+             assert_eq!(
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 513f21313c3937d94b5cfc064b52aa8a840d6cee..33a4f0a855dcd3912394533cf10aee81e03d6e9b 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1143,7 +1143,6 @@
+           "occlusionQueryPrecise": true
+         },
+         "VkPhysicalDeviceVulkan11Features": {
+-          "storageBuffer16BitAccess": true,
+           "multiview": true,
+           "shaderDrawParameters": true
+         },
+diff --git a/crates/metal2vulkan/src/device/tests/description.rs b/crates/metal2vulkan/src/device/tests/description.rs
+index 298182c7352bbb325b2272043cd755c3924f7e61..78199e2f0ab2324199eae6cc577f16acf6378c5d 100644
+--- a/crates/metal2vulkan/src/device/tests/description.rs
++++ b/crates/metal2vulkan/src/device/tests/description.rs
+@@ -112,7 +112,6 @@ fn runtime_floor_is_vulkan_1_3_core_and_the_runtime_s_floor() {
+         VkFeature::BufferDeviceAddress,
+         VkFeature::FragmentStoresAndAtomics,
+         VkFeature::SubgroupSizeControl,
+-        VkFeature::StorageBuffer16BitAccess,
+         VkFeature::ShaderStorageImageWriteWithoutFormat,
+     ] {
+         assert!(d.has(f), "{f:?}");
+@@ -126,6 +125,7 @@ fn runtime_floor_is_vulkan_1_3_core_and_the_runtime_s_floor() {
+         VkFeature::MultiViewport,
+         VkFeature::VertexPipelineStoresAndAtomics,
+         VkFeature::StorageBuffer8BitAccess,
++        VkFeature::StorageBuffer16BitAccess,
+     ] {
+         assert!(!d.has(f), "{f:?}");
+     }
+diff --git a/crates/metal2vulkan/src/device/tests/profile.rs b/crates/metal2vulkan/src/device/tests/profile.rs
+index 68c8207e33e13ae4973e338dd717eb04cd388659..65f01a2ee5f0de690d0437e9f90ed1abaeb18228 100644
+--- a/crates/metal2vulkan/src/device/tests/profile.rs
++++ b/crates/metal2vulkan/src/device/tests/profile.rs
+@@ -147,6 +147,7 @@ fn runtime_floor_derives_the_floor_profile() {
+     assert!(!f.leaf.vertex_stores_and_atomics);
+     assert!(f.leaf.fragment_stores_and_atomics);
+     assert!(!f.leaf.storage_buffer_8bit);
++    assert!(!f.leaf.storage_buffer_16bit);
+     assert!(!f.images.robust_image_access2);
+     // What the tables require of it is supported, and a usage they leave to a feature it does not
+     // require is refused (a typed Format capability).
+diff --git a/crates/metal2vulkan/src/tests/engine_access.rs b/crates/metal2vulkan/src/tests/engine_access.rs
+index 6c30b3b12a0130b693672b71a7002d108cc4169d..96683789203fc58b61a3394e00a4e49d1685818f 100644
+--- a/crates/metal2vulkan/src/tests/engine_access.rs
++++ b/crates/metal2vulkan/src/tests/engine_access.rs
+@@ -1158,11 +1158,7 @@ fn narrow_views_are_declared_where_the_profile_accesses_the_unit() {
+     const ATOMIC_OR: u16 = 241;
+     const NO16: &[VkFeature] = &[VkFeature::StorageBuffer16BitAccess];
+     const NO8: &[VkFeature] = &[VkFeature::StorageBuffer8BitAccess];
+-    const NO_NARROW: &[VkFeature] = &[
+-        VkFeature::StorageBuffer16BitAccess,
+-        VkFeature::StorageBuffer8BitAccess,
+-    ];
+-    let cases: [NarrowCase; 15] = [
++    let cases: [NarrowCase; 13] = [
+         ("moltenvk-m3", &[], "store_half", 2, 0, false),
+         ("moltenvk-m3", &[], "store_i8", 2, 0, false),
+         ("moltenvk-m3", &[], "store_uchar3", 3, 0, false),
+@@ -1173,15 +1169,13 @@ fn narrow_views_are_declared_where_the_profile_accesses_the_unit() {
+         // An under-aligned leaf joins words: no unit holds it.
+         ("moltenvk-m3", &[], "store_i16_bytes", 1, 0, true),
+         ("moltenvk-m3", NO16, "store_half", 1, 0, true),
++        ("moltenvk-m3", NO16, "store_i8", 2, 0, false),
+         ("moltenvk-m3", NO8, "store_half", 2, 0, false),
+         ("moltenvk-m3", NO8, "store_i8", 1, 0, true),
+-        // With 8-bit access alone a byte store does not join its word. The runtime floor
+-        // requires only 16-bit access, so removing that leaves no narrow storage access.
+-        ("moltenvk-m3", NO16, "store_i8", 2, 0, false),
+-        ("runtime-floor", NO_NARROW, "store_half", 1, 0, true),
+-        ("runtime-floor", NO_NARROW, "store_i8", 1, 0, true),
+-        ("runtime-floor", NO16, "store_half", 1, 0, true),
+-        ("runtime-floor", NO16, "store_i8", 1, 0, true),
++        // The runtime's floor has neither width's storage access (Adreno 6xx under Turnip has
++        // neither): every sub-word store joins its word.
++        ("runtime-floor", &[], "store_half", 1, 0, true),
++        ("runtime-floor", &[], "store_i8", 1, 0, true),
+     ];
+     let kernels = leaf_kernels();
+     for (stem, removed, name, data_views, out_views, atomics) in cases {
+diff --git a/scripts/regen-device-profiles/regen_device_profiles.py b/scripts/regen-device-profiles/regen_device_profiles.py
+index 85188f81b633952963b94229a0f2cb9c80bdceb3..38a90c8503bfea1f7da014efbdffd3d46ceb2001 100755
+--- a/scripts/regen-device-profiles/regen_device_profiles.py
++++ b/scripts/regen-device-profiles/regen_device_profiles.py
+@@ -117,7 +117,7 @@ RUNTIME_FLOOR = {
+             "sampleRateShading",
+             "occlusionQueryPrecise")},
+         "VkPhysicalDeviceVulkan11Features": {member: True for member in (
+-            "storageBuffer16BitAccess", "multiview", "shaderDrawParameters")},
++            "multiview", "shaderDrawParameters")},
+         "VkPhysicalDeviceVulkan12Features": {member: True for member in (
+             "bufferDeviceAddress", "runtimeDescriptorArray", "descriptorBindingPartiallyBound",
+             "descriptorBindingUpdateUnusedWhilePending",

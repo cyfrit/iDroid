@@ -83,7 +83,7 @@ func TestApplyLocale(t *testing.T) {
 
 func TestApplyLocaleRejects(t *testing.T) {
 	for _, s := range []localeSettings{{Locale: "en US"},
-		{Languages: []string{"en-US", "x;y"}}, {Hour24: "maybe"}, {TextSize: "huge"}, {BoldText: "1"}, {Keyboards: []string{"de-DE"}}} {
+		{Languages: []string{"en-US", "x;y"}}, {Hour24: "maybe"}, {Dark: "sometimes"}, {Hour24: "auto"}, {TextSize: "huge"}, {BoldText: "1"}, {Keyboards: []string{"de-DE"}}} {
 		if err := applyLocale(t.TempDir(), s); err == nil {
 			t.Errorf("%#v accepted", s)
 		}
@@ -113,6 +113,66 @@ func TestApplyLocalePartialKeepsStamp(t *testing.T) {
 	}
 }
 
+// Android's appearance on a schedule is iOS's Automatic: written once, over a fixed light or
+// dark, and an Automatic iOS already has (with its own schedule) is kept.
+func TestApplyLocaleDarkAuto(t *testing.T) {
+	mode := func(t *testing.T, style string) uint64 {
+		t.Helper()
+		v, _ := readDict(t, style)["UserInterfaceStyleMode"].(uint64)
+		return v
+	}
+	root := t.TempDir()
+	style := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.uikitservices.userInterfaceStyleMode.plist")
+	if err := applyLocale(root, localeSettings{Dark: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	if v := mode(t, style); v != 100 {
+		t.Fatalf("no preference: %d", v)
+	}
+
+	// Fixed dark from an earlier Android, Automatic chosen before it: Automatic again, as chosen.
+	root = t.TempDir()
+	style = filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.uikitservices.userInterfaceStyleMode.plist")
+	if err := applyLocale(root, localeSettings{Dark: "yes"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(style, map[string]any{"UserInterfaceStyleMode": 2, "MostRecentAutomaticMode": 102}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyLocale(root, localeSettings{Dark: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	if v := mode(t, style); v != 102 {
+		t.Fatalf("over fixed dark: %d", v)
+	}
+	// Written once: light chosen in iOS afterwards stays while Android stays on its schedule.
+	if err := writePlist(style, map[string]any{"UserInterfaceStyleMode": 1, "MostRecentAutomaticMode": 102}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyLocale(root, localeSettings{Dark: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	if v := mode(t, style); v != 1 {
+		t.Fatalf("iOS's light overwritten: %d", v)
+	}
+
+	// An Automatic already in iOS is left as it is.
+	root = t.TempDir()
+	style = filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.uikitservices.userInterfaceStyleMode.plist")
+	if err := applyLocale(root, localeSettings{Dark: "no"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(style, map[string]any{"UserInterfaceStyleMode": 101, "MostRecentAutomaticMode": 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyLocale(root, localeSettings{Dark: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	if v := mode(t, style); v != 101 {
+		t.Fatalf("iOS's Automatic overwritten: %d", v)
+	}
+}
+
 // A preference file that cannot be read as a dictionary is left as it is.
 func TestApplyLocaleUndecodableKept(t *testing.T) {
 	root := t.TempDir()
@@ -130,5 +190,50 @@ func TestApplyLocaleUndecodableKept(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(global); string(raw) != string(bad) {
 		t.Errorf("file changed: %q", raw)
+	}
+}
+
+func TestApplyReduceTransparency(t *testing.T) {
+	root := t.TempDir()
+	ax := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.Accessibility.plist")
+	apply := func(v string) {
+		t.Helper()
+		if err := applyLocale(root, localeSettings{ReduceTransparency: v}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A first boot on the GPU leaves iOS's own choice alone.
+	if err := os.MkdirAll(filepath.Dir(ax), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(ax, map[string]any{"EnhancedBackgroundContrastEnabled": true}); err != nil {
+		t.Fatal(err)
+	}
+	apply("no")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != true {
+		t.Fatalf("iOS's choice overwritten: %#v", doc)
+	}
+	// On the CPU it is turned on, once: turned off in iOS, it stays off.
+	if err := writePlist(ax, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	apply("yes")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != true {
+		t.Fatalf("not turned on: %#v", doc)
+	}
+	if err := writePlist(ax, map[string]any{"EnhancedBackgroundContrastEnabled": false}); err != nil {
+		t.Fatal(err)
+	}
+	apply("yes")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != false {
+		t.Fatalf("iOS's choice overwritten: %#v", doc)
+	}
+	// Back on the GPU, what the CPU turned on is undone.
+	if err := writePlist(ax, map[string]any{"EnhancedBackgroundContrastEnabled": true}); err != nil {
+		t.Fatal(err)
+	}
+	apply("no")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != false {
+		t.Fatalf("not undone: %#v", doc)
 	}
 }

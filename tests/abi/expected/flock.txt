@@ -1,0 +1,23 @@
+no operation: r=-1 errno=9
+LOCK_NB alone: r=-1 errno=9
+a bit that is no operation: r=-1 errno=9
+held after those: nothing
+shared: r=0 errno=0
+held after shared: shared
+shared and exclusive: r=0 errno=0
+held after shared and exclusive: exclusive
+unlock and exclusive: r=0 errno=0
+held after unlock and exclusive: nothing
+shared and another bit: r=0 errno=0
+held after shared and another bit: shared
+exclusive, not waiting: r=0 errno=0
+the other, not waiting: r=-1 errno=35
+unlock: r=0 errno=0
+unlock again: r=0 errno=0
+a directory: r=0 errno=0
+a pipe: r=-1 errno=45
+a pipe, no operation: r=-1 errno=45
+a socket: r=-1 errno=45
+a closed descriptor: r=-1 errno=9
+a closed descriptor, no operation: r=-1 errno=9
+end: reached

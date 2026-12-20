@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mic_input">Micrô</string>
+    <string name="mic_disabled">Tắt · Micrô sẽ được ẩn ở lần khởi động iOS tiếp theo.</string>
+    <string name="mic_enabled">Bật · Khả dụng từ lần khởi động iOS tiếp theo khi iDroid đang có tiêu điểm cửa sổ.</string>
+    <string name="mic_denied">Hãy cấp quyền micrô cho iDroid trong cài đặt Android, rồi quay lại đây và bật micrô.</string>
+    <string name="mic_revoked">Đang bật nhưng thiếu quyền. Chạm để tắt.</string>
+</resources>

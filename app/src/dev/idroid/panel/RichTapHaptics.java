@@ -6,9 +6,14 @@ import android.content.Context;
 import android.os.Build;
 import android.util.Log;
 
+import org.lsposed.hiddenapibypass.HiddenApiBypass;
+
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Locale;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 
 /**
  * RichTap transient effects, with intensity and frequency, via the vendor's HapticPlayer.
@@ -19,6 +24,7 @@ final class RichTapHaptics extends Haptics {
 
     private final Method create, start, stop;
     private final Constructor<?> player;
+    private final ExecutorService worker; // where MiHaptic's stop() queues its cancel, if found
     private Object tapPlayer;
     private boolean failed;
 
@@ -46,6 +52,23 @@ final class RichTapHaptics extends Haptics {
         player = p.getConstructor(effect);
         start = p.getMethod("start", int.class, int.class, int.class);
         stop = p.getMethod("stop");
+        worker = workerOf(p);
+    }
+
+    /** MiHaptic's HapticPlayer sends start and stop from one static executor of its own. */
+    private static ExecutorService workerOf(Class<?> player) {
+        if (Build.VERSION.SDK_INT < 28) return null;
+        try {
+            // A blocked field to getDeclaredField.
+            for (Field f : HiddenApiBypass.getStaticFields(player)) {
+                if (!f.getName().equals("mExcutor")) continue;
+                f.setAccessible(true);
+                return (ExecutorService) f.get(null);
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.w(TAG, "RichTap worker", e);
+        }
+        return null;
     }
 
     private static boolean supportsHe1(Class<?> player) throws ReflectiveOperationException {
@@ -54,9 +77,10 @@ final class RichTapHaptics extends Haptics {
             int major = (int) player.getMethod("getMajorVersion").invoke(null);
             return major >= HE_1_MIN_MAJOR && major <= 0xff;
         } catch (NoSuchMethodException e) {
-            // Xiaomi's MiHaptic player exposes a string instead. HE 1 was verified on 2.0.
-            return "Xiaomi".equalsIgnoreCase(Build.MANUFACTURER)
-                    && "2.0".equals(player.getMethod("getVersion").invoke(null));
+            // MiHaptic 1.0 (myron) and 2.0 both accept HE 1 transients.
+            if (!"Xiaomi".equalsIgnoreCase(Build.MANUFACTURER)) return false;
+            Object version = player.getMethod("getVersion").invoke(null);
+            return "1.0".equals(version) || "2.0".equals(version);
         }
     }
 
@@ -68,6 +92,9 @@ final class RichTapHaptics extends Haptics {
     private static int frequency(float hz) {
         return Math.round(Math.max(40, Math.min(53, 40 + (hz - 80) * 13 / 120)));
     }
+
+    @Override
+    public boolean separateAttacks() { return true; }
 
     private Object newPlayer(String event) throws ReflectiveOperationException {
         return player.newInstance(create.invoke(null,
@@ -96,12 +123,22 @@ final class RichTapHaptics extends Haptics {
     @Override
     public void sustain(float strength, float hz) {
         // The detector can emit a tap at the onset of a sustained waveform.
-        stopTap();
+        // stop() only queues the tap's cancel. HyperOS drops a vibration that reaches the
+        // service before it, in favour of the tap's effect (logcat: "Ignoring incoming
+        // vibration in favor of current Dynamic Effect").
+        if (stopTap() && worker != null) {
+            try {
+                worker.submit(() -> { }).get();
+            } catch (InterruptedException | ExecutionException e) {
+                Log.w(TAG, "RichTap stop wait", e);
+            }
+        }
         super.sustain(strength, hz);
     }
 
-    private void stopTap() {
-        if (tapPlayer == null) return;
+    /** Whether a tap's player was there to stop. */
+    private boolean stopTap() {
+        if (tapPlayer == null) return false;
         try {
             stop.invoke(tapPlayer);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
@@ -110,5 +147,6 @@ final class RichTapHaptics extends Haptics {
         } finally {
             tapPlayer = null;
         }
+        return true;
     }
 }

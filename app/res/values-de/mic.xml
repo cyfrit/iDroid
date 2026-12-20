@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mic_input">Mikrofon</string>
+    <string name="mic_disabled">Aus · Das Mikrofon wird beim nächsten Start von iOS ausgeblendet.</string>
+    <string name="mic_enabled">Ein · Ab dem nächsten Start von iOS verfügbar, solange iDroid den Fokus hat.</string>
+    <string name="mic_denied">Erlaube iDroid in den Android-Einstellungen den Mikrofonzugriff, kehre dann hierher zurück und schalte das Mikrofon ein.</string>
+    <string name="mic_revoked">Ein, Berechtigung fehlt. Tippen, um es auszuschalten.</string>
+</resources>

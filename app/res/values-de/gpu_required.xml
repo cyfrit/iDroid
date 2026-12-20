@@ -1,0 +1,17 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS braucht eine GPU, die für es zeichnen kann, und die GPU dieses Geräts kann das nicht. Was installiert ist, bleibt erhalten.</string>
+    <string name="gpu_unsupported">Die GPU kann nicht für iOS zeichnen: Dieses Gerät wird nicht unterstützt.</string>
+    <string name="gpu_required_before">Frühere Versionen haben iOS hier auf dem Prozessor gezeichnet, ohne zu fragen. Das wählst du jetzt selbst, unten auf dieser Seite. Was installiert ist, bleibt erhalten.</string>
+    <string name="gpu_required_android">Hardware-Rendering erfordert Android 11 oder neuer: Dieses Gerät wird nicht unterstützt.</string>
+    <string name="gpu_required_build">Diese Version der App hat keine GPU-Unterstützung.</string>
+    <string name="gpu_required_report">Um die GPU dieses Geräts zu melden, kopiere die Angaben unten.</string>
+    <string name="gpu_cpu_anyway">Trotzdem CPU-Rendering verwenden</string>
+    <string name="gpu_cpu_title">CPU-Rendering verwenden?</string>
+    <string name="gpu_cpu_detail">Dieses Gerät wird nicht unterstützt. Auf dem Prozessor statt der GPU gezeichnet, ruckelt iOS und die Bildrate ist niedrig, und manche Bildschirme und Apps werden nicht korrekt dargestellt.\n\nDas ist erwartet und kein Fehler: Probleme mit Geschwindigkeit oder Darstellung auf diesem Gerät werden nicht untersucht.</string>
+    <string name="gpu_cpu_confirm">Trotzdem verwenden</string>
+    <string name="gpu_cpu_wait">Trotzdem verwenden (%1$d)</string>
+    <string name="settings_cpu_rendering">CPU-Rendering (nicht unterstützt)</string>
+    <string name="settings_cpu_rendering_detail">iOS startet, obwohl die GPU dieses Geräts nicht für es zeichnen kann. Langsam; Probleme mit Geschwindigkeit oder Darstellung sind zu erwarten.</string>
+    <string name="settings_cpu_rendering_lighter">Um den Prozessor zu schonen, wird das iPhone in 2× gezeichnet und „Transparenz reduzieren“ von iOS aktiviert. Gilt beim nächsten Start des iPhones.</string>
+</resources>

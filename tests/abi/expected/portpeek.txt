@@ -1,0 +1,29 @@
+empty: kr=5
+empty, seqno 1: kr=5
+send 8 bytes: kr=0
+send a port: kr=0
+send a header: kr=0
+head: kr=0 seqno=0 size=40 id=1000 cnt=52, trailer type=0 size=8 seqno=0, sender ours 1, audit pid ours 1 euid ours 1
+head again: kr=0 seqno=0 size=40 id=1000 cnt=52, trailer type=0 size=8 seqno=0, sender ours 1, audit pid ours 1 euid ours 1
+seqno 1: kr=0 seqno=1 size=52 id=1001 cnt=52, trailer type=0 size=8 seqno=1, sender ours 1, audit pid ours 1 euid ours 1
+seqno 2: kr=0 seqno=2 size=32 id=1002 cnt=52, trailer type=0 size=8 seqno=2, sender ours 1, audit pid ours 1 euid ours 1
+seqno 3: kr=5
+null trailer: kr=0 seqno=0 size=40 id=1000 cnt=8, trailer type=0 size=8 seqno=0
+seqno trailer: kr=0 seqno=0 size=40 id=1000 cnt=12, trailer type=0 size=8 seqno=0
+sender trailer: kr=0 seqno=0 size=40 id=1000 cnt=20, trailer type=0 size=8 seqno=0, sender ours 1
+context trailer: kr=18
+audit trailer in its size: kr=0 seqno=0 size=40 id=1000 cnt=52, trailer type=0 size=8 seqno=0, sender ours 1, audit pid ours 1 euid ours 1
+audit trailer in less: kr=18
+null trailer in nothing: kr=18
+receive: kr=0 id=1000 size=32, trailer size=52 seqno=0 sender ours 1
+head after a receive: kr=0 seqno=1 size=52 id=1001 cnt=52, trailer type=0 size=8 seqno=1, sender ours 1, audit pid ours 1 euid ours 1
+seqno 1 after a receive: kr=0 seqno=1 size=52 id=1001 cnt=52, trailer type=0 size=8 seqno=1, sender ours 1, audit pid ours 1 euid ours 1
+seqno 2 after a receive: kr=0 seqno=2 size=32 id=1002 cnt=52, trailer type=0 size=8 seqno=2, sender ours 1, audit pid ours 1 euid ours 1
+seqno 3 after a receive: kr=5
+MACH_PORT_NULL: kr=17
+MACH_PORT_DEAD: kr=17
+a dead name: kr=15
+a port set: kr=17
+a name no longer in the space: kr=15
+names without a receive right: exit 0
+end: reached

@@ -7,11 +7,13 @@
 #include <cstdint>
 #include <vector>
 
+#include "method_reply.h"
 #include "trap.h"
 
 namespace idroid::mig {
 
-enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kIoInterest, kEventlink, kTaskIdentityToken, kAuditSession, kTaskInfo, kProcessorSet, kTaskName };
+enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kIoInterest, kEventlink, kTaskIdentityToken, kAuditSession, kTaskInfo, kProcessorSet, kTaskName, kCount };
+inline constexpr int kKobjCount = static_cast<int>(Kobj::kCount);
 
 // Identifies a port name as a kernel object of this process (0: not one).
 Kobj kobject(uint32_t name);
@@ -44,9 +46,20 @@ struct ReplySpec {
   uint32_t ool_len = 0;
   bool has_ool = false;
   std::vector<uint8_t> payload;
+  MethodReply method;
+  void method_output(const void* bytes, uint32_t len, const uint64_t* scalars, uint32_t count, uint64_t written) {
+    if (ports.empty() && !has_ool && payload.empty() && method.write(bytes, len, scalars, count, written)) return;
+    // Standalone IOKit callers and short receives still get the full payload.
+    payload.reserve(16 + ((size_t{len} + 3) & ~size_t{3}) + 8ull * count);
+    inband(bytes, len);
+    u32(count);
+    if (count) append(scalars, 8ull * count);
+    u64(written);
+  }
   void u32(uint32_t v) { append(&v, 4); }
   void u64(uint64_t v) { append(&v, 8); }
   void append(const void* p, size_t n) {
+    if (!n) return;
     auto* b = static_cast<const uint8_t*>(p);
     payload.insert(payload.end(), b, b + n);
   }

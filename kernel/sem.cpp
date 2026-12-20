@@ -4,18 +4,20 @@
 
 #include "darwin.h"
 #include "shm.h"
+#include "signals.h"
 
 namespace idroid::sem {
 
-void wait(std::atomic<uint32_t>* value) {
-  while (true) {
+int wait(std::atomic<uint32_t>* value) {
+  while (!thread_ending()) {
     uint32_t v = value->load();
     if (v > 0) {
-      if (value->compare_exchange_weak(v, v - 1)) return;
+      if (value->compare_exchange_weak(v, v - 1)) return 0;
     } else {
       shm::wait(value, 0, -1);
     }
   }
+  return darwin::EINTR_;
 }
 
 int trywait(std::atomic<uint32_t>* value) {

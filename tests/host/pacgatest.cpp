@@ -227,6 +227,18 @@ static void reach() {
   expect(!pacga::decode_b(at, 0xd503201fu, &decoded), "decode rejects NOP");
   expect(!pacga::decode_b(at, 0x94000001u, &decoded), "decode rejects BL");
   expect(pacga::is_pacga(0x9ac23020u) && !pacga::is_pacga(0x9ac23420u), "PACGA's encoding");
+  // SoftPacga UDF #(1<<15 | m<<10 | n<<5 | d) decodes back to PACGA Xd, Xn, Xm|SP.
+  expect(pacga::is_soft_pacga(0x8000u | (2u << 10) | (1u << 5) | 0u), "SoftPacga UDF recognized");
+  expect(!pacga::is_soft_pacga(0x0000u) && !pacga::is_soft_pacga(0x9ac23020u), "non-SoftPacga rejected");
+  expect(pacga::decode_soft_pacga(0x8000u | (2u << 10) | (1u << 5) | 0u) == pacga_insn(0, 1, 2),
+         "decode SoftPacga x0, x1, x2");
+  expect(pacga::decode_soft_pacga(0x8000u | (31u << 10) | (31u << 5) | 31u) == pacga_insn(31, 31, 31),
+         "decode SoftPacga xzr, xzr, sp");
+  expect(pacga::decode_soft_pacga(pacga_insn(4, 5, 6)) == pacga_insn(4, 5, 6),
+         "decode passes raw PACGA through");
+  expect(pacga::emit_stub(stub, at, at + pacga::kRoutineEntry, at + 0x10,
+                          pacga::decode_soft_pacga(0x8000u | (31u << 10) | (1u << 5) | 0u)) != 0,
+         "emit_stub accepts decoded SoftPacga");
   printf("ok reach\n");
 }
 

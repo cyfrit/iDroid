@@ -1,0 +1,9 @@
+a file: r=0 errno=0
+a directory: r=0 errno=0
+a pipe's read end: r=-1 errno=22
+a pipe's write end: r=-1 errno=22
+a socket: r=-1 errno=22
+a named pipe: r=0 errno=0
+a closed descriptor: r=-1 errno=9
+no descriptor: r=-1 errno=9
+end: reached

@@ -1,0 +1,10 @@
+shebang exit: exit 7
+shebang arguments: exit 9
+shebang optional argument: exit 11
+shebang non-executable interpreter: exit 13
+shebang nested script: exit 8
+shebang self-referencing script: exit 8
+shebang fifo target: exit 13
+shebang fifo interpreter: exit 13
+shebang four scripts to fifo: exit 8
+end: reached

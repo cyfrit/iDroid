@@ -1,0 +1,6 @@
+clonefile of a file under umask 077: r=0 errno=0
+the file's clone: 755
+clonefile of a directory under umask 077: r=0 errno=0
+the directory's clone: 755
+the file in it: 640
+end: reached

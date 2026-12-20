@@ -149,6 +149,7 @@ static void call(GuestContext* uc) {
         case gen::B_readv: case gen::B_readv_nocancel:
         case gen::B_writev: case gen::B_writev_nocancel:
         case gen::B_wait4: case gen::B_wait4_nocancel:
+        case gen::B_waitid: case gen::B_waitid_nocancel:
         case gen::B_accept: case gen::B_accept_nocancel:
         case gen::B_recvfrom: case gen::B_recvfrom_nocancel:
         case gen::B_recvmsg: case gen::B_recvmsg_nocancel:

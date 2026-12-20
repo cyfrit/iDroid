@@ -68,18 +68,20 @@ final class VolumeLink {
 
     private void run() {
         byte[] record = new byte[8];
+        int attempt = 0;
         while (running) {
             LocalSocket s = new LocalSocket();
             Thread w = null;
             try {
                 s.connect(new LocalSocketAddress(path, LocalSocketAddress.Namespace.FILESYSTEM));
+                attempt = 0;
                 socket = s;
                 outgoing.clear();  // a step of a link that went is not this link's
                 if (onConnected != null) onConnected.run();
                 w = new Thread(() -> write(s), "volume-link-out");
                 writer = w;
                 w.start();
-                DataInputStream in = new DataInputStream(s.getInputStream());
+                DataInputStream in = new DataInputStream(new LocalSocketInput(s.getInputStream()));
                 while (running) {
                     in.readFully(record);
                     java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(record).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -99,7 +101,7 @@ final class VolumeLink {
                 try { s.close(); } catch (IOException ignored) { }
             }
             try {
-                Thread.sleep(500);
+                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
             } catch (InterruptedException e) {
                 return;
             }

@@ -83,6 +83,12 @@ bool net_en0_ipv4(uint32_t* addr, uint32_t* mask) {
   if (mask) *mask = m;
   return a != 0;
 }
+// The guest's memory here is one mapping (init_guest_mem); anything else is not the guest's.
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  memcpy(dst, reinterpret_cast<const void*>(src), n);
+  return true;
+}
 }  // namespace trap
 
 }  // namespace idroid
@@ -177,6 +183,20 @@ trap::Sys a80211_set(uint32_t type, void* buf, uint32_t len) {
   req->req_len = len;
   req->req_data = buf ? reinterpret_cast<uint64_t>(gbuf) : 0;
   if (buf && len) memcpy(gbuf, buf, len);
+  trap::Sys res{};
+  bool handled = wifi::handle_ioctl(0, kSiocSA80211, reinterpret_cast<uint64_t>(req), &res);
+  check(handled, "SIOCSA80211 handled");
+  return res;
+}
+
+// A SIOCSA80211 whose payload is at an address of the caller's choosing.
+trap::Sys a80211_set_at(uint32_t type, uint64_t data, uint32_t len) {
+  auto* req = reinterpret_cast<A80211Req*>(g_guest_mem);
+  memset(req, 0, sizeof *req);
+  memcpy(req->ifname, "en0", 4);
+  req->req_type = type;
+  req->req_len = len;
+  req->req_data = data;
   trap::Sys res{};
   bool handled = wifi::handle_ioctl(0, kSiocSA80211, reinterpret_cast<uint64_t>(req), &res);
   check(handled, "SIOCSA80211 handled");
@@ -410,17 +430,128 @@ void test_events_and_handover() {
   check(recv_kev(fd_80211, &msg) && msg.event_code == 4,
         "initial 802.11 LINK_CHANGED delivered on filter setup");
 
-  // Reasserting power in response to a notification must not generate another one.
-  // Even a request for the opposite state cannot change the Android radio.
+  // The guest's POWER request is kept for the guest: Android's radio is not its to switch.
+  // A request for the state it already sees makes no event, as wifid reasserts power on
+  // POWER_CHANGED and an echo of each write made it loop.
+  int scan_done = 0;
+  auto drain = [&](int* power_events, bool* down, bool* assoc_done) {
+    *power_events = 0;
+    *down = *assoc_done = false;
+    while (recv_kev(fd_80211, &msg, 100)) {
+      if (msg.event_code == 1) ++*power_events;
+      if (msg.event_code == 10) ++scan_done;
+      if (msg.event_code == 9) *assoc_done = true;
+      if (msg.event_code == 4) {
+        uint32_t d = 0;
+        memcpy(&d, msg.data + 16, 4);
+        if (d == 1) *down = true;
+      }
+    }
+  };
+  int guest_power = 0;
+  bool guest_down = false, guest_assoc = false;
   uint32_t power[6] = {1, 1, 1};  // version, radio count, state[4]
   check(!a80211_set(19, power, sizeof power).err, "POWER on acknowledged");
+  drain(&guest_power, &guest_down, &guest_assoc);
+  check(guest_power == 0 && !guest_down, "POWER on while on makes no event");
+
   power[2] = 0;
   check(!a80211_set(19, power, sizeof power).err, "POWER off acknowledged");
-  check(!a80211_get(19, power, sizeof power).err && power[2] == 1,
-        "POWER still reports Android's state");
-  // SCAN_DONE follows both writes in the same event ring.
-  check(!a80211_set(10, nullptr, 0).err && recv_kev(fd_80211, &msg) && msg.event_code == 10,
-        "POWER writes do not echo POWER_CHANGED");
+  uint32_t seen[6] = {};
+  check(!a80211_get(19, seen, sizeof seen).err && seen[2] == 0, "POWER reads off after the guest's off");
+  check(!wifi::powered() && !wifi::associated(), "the guest sees no Wi-Fi after its off");
+  drain(&guest_power, &guest_down, &guest_assoc);
+  check(guest_power == 1, "one POWER_CHANGED for the guest's off");
+  check(guest_down, "802.11 LINK_CHANGED down for the guest's off");
+  // en0 keeps its address (this hides Wi-Fi, it does not cut the network), so no link-off.
+  check(!recv_kev(fd_dl, &msg, 100), "no KEV_DL_LINK_OFF for the guest's off while en0 has an address");
+
+  check(!a80211_set(19, power, sizeof power).err, "POWER off again acknowledged");
+  drain(&guest_power, &guest_down, &guest_assoc);
+  check(guest_power == 0 && !guest_down, "POWER off while off makes no event");
+
+  // Android's reports keep coming and stay out of the guest's sight while it is off.
+  wifi::report(make_report("Elsewhere", wifi::kSecWpa2Psk, 2437, htonl(0xc0a80132u)));
+  check(!a80211_get(19, seen, sizeof seen).err && seen[2] == 0, "POWER stays off across Android's report");
+  drain(&guest_power, &guest_down, &guest_assoc);
+  check(guest_power == 0 && !guest_assoc, "Android's report makes no 802.11 event while the guest is off");
+  check(a80211_set(10, nullptr, 0).err == darwin::ENXIO_, "no scan while the guest is off");
+  // Android scans on its own account too: the results are kept, the guest is not told.
+  wifi::ScanEntry heard{};
+  heard.rssi = -50;
+  heard.frequency = 2437;
+  heard.security = wifi::kSecWpa2Psk;
+  heard.ssid_len = 9;
+  memcpy(heard.ssid, "Elsewhere", 9);
+  scan_done = 0;
+  wifi::report_scans(1, &heard, 1);
+  drain(&guest_power, &guest_down, &guest_assoc);
+  check(scan_done == 0, "Android's scan makes no SCAN_DONE while the guest is off");
+  wifi::report_scans(2, nullptr, 0);  // the scan tests below start with no table
+
+  // A payload that cannot hold a state, or is not the guest's, changes nothing.
+  uint32_t on_state[6] = {1, 1, 1};
+  check(a80211_set(19, on_state, 8).err == darwin::EINVAL_, "POWER with a short payload is EINVAL");
+  check(a80211_set_at(19, 0x1000, sizeof on_state).err == darwin::EFAULT_,
+        "POWER with a payload that is not the guest's is EFAULT");
+  check(!wifi::powered(), "and neither turned Wi-Fi on");
+  drain(&guest_power, &guest_down, &guest_assoc);
+  check(guest_power == 0, "nor made an event");
+
+  // en0 gets another address that Android has not reported yet: it is report()'s to
+  // publish, and the guest's switch neither announces it nor takes it for the old one.
+  const uint32_t reported_en0 = g_mock_en0_addr.load(std::memory_order_acquire);
+  const uint32_t unreported_en0 = htonl(0x0a000003u);
+  check(unreported_en0 != reported_en0, "the unreported address differs from the reported one");
+  g_mock_en0_addr.store(unreported_en0, std::memory_order_release);
+
+  // On shows Android's latest state at once.
+  power[2] = 1;
+  check(!a80211_set(19, power, sizeof power).err, "POWER on acknowledged after off");
+  check(!a80211_get(19, seen, sizeof seen).err && seen[2] == 1, "POWER reads on after the guest's on");
+  check(wifi::powered() && wifi::associated(), "the guest sees Android's Wi-Fi again");
+  wifi::Report back{};
+  wifi::current(&back);
+  check(back.ssid_len == 9 && !memcmp(back.ssid, "Elsewhere", 9),
+        "and the network Android reported while it was off");
+  drain(&guest_power, &guest_down, &guest_assoc);
+  check(guest_power == 1 && guest_assoc && !guest_down,
+        "one POWER_CHANGED and an ASSOC_DONE for the guest's on");
+  check(recv_kev(fd_dl, &msg, 100) && msg.event_code == 13, "KEV_DL_LINK_ON for the guest's on");
+  check(!recv_kev(fd_inet, &msg, 100), "no address event for an address Android has not reported");
+  g_mock_en0_addr.store(reported_en0, std::memory_order_release);
+
+  // On is Android's to give: with its radio off, the guest's on leaves Wi-Fi off.
+  power[2] = 0;
+  check(!a80211_set(19, power, sizeof power).err, "POWER off before Android's radio goes off");
+  wifi::Report radio_off = make_report("Elsewhere", wifi::kSecWpa2Psk, 2437, htonl(0xc0a80132u));
+  radio_off.powered = 0;
+  radio_off.associated = 0;
+  wifi::report(radio_off);
+  drain(&guest_power, &guest_down, &guest_assoc);
+  power[2] = 1;
+  check(!a80211_set(19, power, sizeof power).err, "POWER on with Android's radio off acknowledged");
+  check(!a80211_get(19, seen, sizeof seen).err && seen[2] == 0 && !wifi::powered(),
+        "POWER stays off while Android's radio is off");
+  drain(&guest_power, &guest_down, &guest_assoc);
+  check(guest_power == 0, "and makes no POWER_CHANGED");
+  wifi::report(make_report("Elsewhere", wifi::kSecWpa2Psk, 2437, htonl(0xc0a80132u)));
+  check(wifi::powered(), "Android's radio coming back shows, the guest having asked for on");
+  drain(&guest_power, &guest_down, &guest_assoc);
+  check(guest_power == 1, "with one POWER_CHANGED");
+  while (recv_kev(fd_dl, &msg, 100)) {
+  }
+
+  // A request without a payload carries the state in req_val: off and on again.
+  check(!a80211_set(19, nullptr, 0).err && !wifi::powered(), "POWER with no payload and req_val 0 is off");
+  check(!a80211_set(19, power, sizeof power).err && wifi::powered(), "and on again");
+  drain(&guest_power, &guest_down, &guest_assoc);
+  check(guest_power == 2, "a POWER_CHANGED for each of the two");
+  wifi::report(make_report("HomeWPA3", wifi::kSecWpa3Sae, 5240, htonl(0xc0a80132u)));
+  drain(&guest_power, &guest_down, &guest_assoc);
+  while (recv_kev(fd_dl, &msg, 100)) {
+  }
+  check(!recv_kev(fd_inet, &msg, 100), "the guest's POWER requests leave en0's address alone");
 
   // VPN changes effective en0 IP while underlying Wi-Fi IP stays unchanged.
   const uint32_t old_eff = g_mock_en0_addr.load(std::memory_order_acquire);

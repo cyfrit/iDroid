@@ -97,9 +97,7 @@ static UInt32 gBufferFrames = kDefaultBufferFrames;  // guarded by gLock
 static float gVolume = -1;         // what iOS has; -1 until the first reading
 #endif
 
-#if IDROID_AUDIO_MAC
-// macOS coreaudiod mixes natively in interleaved 32-bit float; DoIOOperation converts to
-// 16-bit signed PCM before writing to /dev/idroid-audio.
+// Interleaved Float32 for the iPhone speaker and macOS coreaudiod.
 static const AudioStreamBasicDescription kFormat = {
     .mSampleRate = kSampleRate,
     .mFormatID = kAudioFormatLinearPCM,
@@ -110,7 +108,7 @@ static const AudioStreamBasicDescription kFormat = {
     .mChannelsPerFrame = kChannels,
     .mBitsPerChannel = 32,
 };
-#else
+#if !IDROID_AUDIO_MAC
 // iPad speaker DSP graphs (speaker_general) output 4 channels (two stereo pairs); iPhone uses 2.
 // The host audio link always carries 2-channel stereo PCM, so 4-channel output is downmixed
 // to stereo in DoIOOperation.
@@ -131,11 +129,12 @@ static AudioStreamBasicDescription gSpeakerFormat;
 static pthread_once_t gSpeakerFormatOnce = PTHREAD_ONCE_INIT;
 
 static void init_speaker_format(void) {
-  gSpeakerFormat = kStereoFormat;
+  gSpeakerFormat = kFormat;
   char machine[64] = {0};
   size_t len = sizeof machine - 1;
   if (sysctlbyname("hw.machine", machine, &len, NULL, 0) == 0 && strncmp(machine, "iPad", 4) == 0) {
     gSpeakerChannels = 4;
+    gSpeakerFormat = kStereoFormat;
     gSpeakerFormat.mChannelsPerFrame = 4;
     gSpeakerFormat.mBytesPerFrame = 4 * 2;
     gSpeakerFormat.mBytesPerPacket = 4 * 2;
@@ -828,7 +827,13 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
   gHostTicksPerFrame = (1e9 / kSampleRate) * tb.denom / tb.numer;
   signal(SIGPIPE, SIG_IGN);
   gSpeaker = open("/dev/idroid-audio", O_WRONLY | O_CLOEXEC);
-  const UInt32 format[4] = {0x55414449 /* 'IDAU' */, (UInt32)kSampleRate, kChannels, 16};
+  // IDAU sample width identifies the wire encoding: 16 = signed PCM, 32 = IEEE float.
+#if IDROID_AUDIO_MAC
+  const UInt32 bits = 16;
+#else
+  const UInt32 bits = gSpeakerFormat.mBitsPerChannel;
+#endif
+  const UInt32 format[4] = {0x55414449 /* 'IDAU' */, (UInt32)kSampleRate, kChannels, bits};
   if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
   gVolumeDev = open("/dev/idroid-volume", O_RDWR | O_CLOEXEC);
   if (gVolumeDev >= 0) {
@@ -847,8 +852,8 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
   os_log(gLog, "device '%{public}@', %.0f Hz, %d channels, 16-bit: %{public}s", kDeviceUID, kSampleRate, kChannels,
          gSpeaker >= 0 ? "ready" : "no /dev/idroid-audio, the sound goes nowhere");
 #else
-  os_log(gLog, "device '%{public}@', %.0f Hz, %u channels (-> %d ch out), 16-bit: %{public}s", kDeviceUID, kSampleRate,
-         gSpeakerChannels, kChannels, gSpeaker >= 0 ? "ready" : "no /dev/idroid-audio, the sound goes nowhere");
+  os_log(gLog, "device '%{public}@', %.0f Hz, %u channels (-> %d ch out), %u-bit: %{public}s", kDeviceUID, kSampleRate,
+         gSpeakerChannels, kChannels, bits, gSpeaker >= 0 ? "ready" : "no /dev/idroid-audio, the sound goes nowhere");
 #endif
   return kAudioHardwareNoError;
 }
@@ -1016,7 +1021,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
   if (gSpeakerChannels == kChannels) {
     // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
     // is a cycle lost: this thread does not wait.
-    write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
+    write(gSpeaker, mainBuffer, (size_t)frames * gSpeakerFormat.mBytesPerFrame);
   } else {
     // Downmix 4-channel speaker DSP output to 2-channel stereo for /dev/idroid-audio.
     // On 2-speaker iPads (e.g. iPad mini 6) the DSP graph writes stereo to channels 0/1

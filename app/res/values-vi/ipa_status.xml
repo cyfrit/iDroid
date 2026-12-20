@@ -1,0 +1,33 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="ipa_history">Lịch sử cài đặt IPA</string>
+    <string name="ipa_history_detail">Tiến độ, kết quả đăng ký và khôi phục</string>
+    <string name="ipa_status_error">Không thể lưu trạng thái cài đặt.</string>
+    <string name="ipa_none">Chưa có lượt cài đặt nào trong môi trường này.</string>
+    <string name="ipa_note">Đăng ký thành công không đảm bảo lần mở đầu tiên chạy được. Bạn có thể đóng bảng này trong khi quá trình cài đặt vẫn tiếp tục.</string>
+    <string name="ipa_queued_job">Đang chờ</string>
+    <string name="ipa_unpacking">Đang giải nén</string>
+    <string name="ipa_waiting">Đang chờ iOS</string>
+    <string name="ipa_checking">Đang kiểm tra ứng dụng</string>
+    <string name="ipa_moving">Đang thay thế gói ứng dụng</string>
+    <string name="ipa_registering">Đang đăng ký với iOS</string>
+    <string name="ipa_installed">Đã đăng ký trên iOS</string>
+    <string name="ipa_restoring">Đang khôi phục phiên bản trước</string>
+    <string name="ipa_restored">Cập nhật thất bại · Đã khôi phục phiên bản trước</string>
+    <string name="ipa_recovery">Đang chờ khôi phục · Khởi động lại iOS để thử lại</string>
+    <string name="ipa_invalid">Kiểm tra ứng dụng thất bại</string>
+    <string name="ipa_failed">Cài đặt thất bại</string>
+    <string name="ipa_unpack_failed">Giải nén thất bại</string>
+    <string name="ipa_interrupted">Giải nén bị gián đoạn · Hãy chọn lại tệp IPA</string>
+    <string name="ipa_unpacked">Đã giải nén %1$s</string>
+    <string name="ipa_result_unknown">Đang chờ kết quả cài đặt</string>
+    <string name="ipa_move_reason">Không thể di chuyển gói ứng dụng.</string>
+    <string name="ipa_register_reason">LaunchServices không thể đăng ký ứng dụng.</string>
+    <string name="ipa_interrupted_reason">Quá trình cài đặt bị gián đoạn.</string>
+    <string name="ipa_bad_executable">Tệp thực thi của ứng dụng bị thiếu hoặc không đầy đủ.</string>
+    <string name="ipa_no_arm64">Ứng dụng này không hỗ trợ ARM64. Hãy chọn bản dựng ARM64.</string>
+    <string name="ipa_store_encrypted">Ứng dụng này được mã hóa từ App Store. Hãy chọn bản không mã hóa từ nhà phát triển.</string>
+    <string name="ipa_bad_info">Thông tin trong Info.plist bị thiếu hoặc không hợp lệ.</string>
+    <string name="ipa_bad_payload">Thư mục Payload phải chứa đúng một ứng dụng.</string>
+    <string name="ipa_no_receipt">Không có kết quả cài đặt. Hãy kiểm tra Màn hình chính.</string>
+</resources>

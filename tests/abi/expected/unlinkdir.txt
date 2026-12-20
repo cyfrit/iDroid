@@ -1,0 +1,11 @@
+unlink an empty directory: r=-1 errno=1
+it is still there: yes
+unlink a directory that holds a file: r=-1 errno=1
+unlinkat an empty directory: r=-1 errno=1
+unlink a link to a directory: r=0 errno=0
+the directory it named is still there: yes
+rmdir a file: r=-1 errno=20
+unlinkat a file as a directory: r=-1 errno=20
+unlinkat an empty directory as one: r=0 errno=0
+unlink no name: r=-1 errno=2
+end: reached

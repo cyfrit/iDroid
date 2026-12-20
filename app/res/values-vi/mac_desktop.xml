@@ -1,0 +1,126 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_mac_mouse">Chạm như chuột</string>
+    <string name="settings_mac_mouse_detail">Ở chế độ Chạm như chuột, chạm để nhấp hoặc kéo để di chuyển. Chạm hai ngón để nhấp phải hoặc vuốt hai ngón để cuộn. Nhấn giữ nút con trỏ trên thanh phím để đổi chế độ.</string>
+    <string name="mac_command_key">Command và phím tắt Mac</string>
+    <string name="mac_shortcut_undo">Hoàn tác</string>
+    <string name="mac_shortcut_redo">Làm lại</string>
+    <string name="mac_shortcut_find">Tìm kiếm</string>
+    <string name="mac_shortcut_save">Lưu</string>
+    <string name="mac_shortcut_full_screen">Toàn màn hình</string>
+    <string name="mac_unicode_input">Nhập bằng bộ gõ Android. Tạm thời dùng Unicode Hex Input trên Mac.</string>
+    <string name="mac_unicode_unavailable">Không thể dùng nhập Unicode. Hãy đăng nhập vào Mac rồi thử lại.</string>
+    <string name="mac_unicode_modifier">Chưa gửi gì. Hãy thả các phím bổ trợ trước khi nhập văn bản.</string>
+    <string name="mac_unicode_unsupported">Chưa gửi gì. Văn bản có ký tự không được hỗ trợ. Hãy dùng Bộ nhớ tạm để chép sang Mac.</string>
+    <string name="mac_unicode_retry">Chưa gửi văn bản. Chờ gõ xong rồi thử lại tối đa 256 ký tự mỗi lần.</string>
+    <string name="mac_desktop_title">Desktop trên máy tính</string>
+    <string name="mac_desktop_summary_off">Dùng macOS toàn màn hình trên máy tính qua scrcpy hoặc màn hình ngoài</string>
+    <string name="mac_desktop_summary_on">Sẵn sàng · %1$s</string>
+    <string name="mac_desktop_summary_connected">Đã kết nối màn hình · %1$s</string>
+
+    <string name="mac_desktop_status_heading">Kiểm tra môi trường</string>
+    <string name="mac_desktop_check_android">Android &amp; đầu vào UHID</string>
+    <string name="mac_desktop_check_android_uhid">Android %1$s (API %2$d): hỗ trợ màn hình ảo + chuột &amp; bàn phím UHID</string>
+    <string name="mac_desktop_check_android_mirror">Android %1$s (API %2$d): nên dùng Phản chiếu + UHID hoặc Màn hình ngoài (cần Android 15+ cho chuột UHID trên màn hình ảo)</string>
+    <string name="mac_desktop_check_android_sdk">Android %1$s (API %2$d): màn hình ảo SDK hoặc Màn hình ngoài (cần Android 11+ cho UHID &amp; âm thanh)</string>
+    <string name="mac_desktop_check_android_mirror_sdk">Android %1$s (API %2$d): chế độ Phản chiếu (SDK) hoặc Màn hình ngoài (cần Android 10+ cho màn hình ảo, Android 11+ cho UHID &amp; âm thanh)</string>
+    <string name="mac_desktop_check_dev">Tùy chọn nhà phát triển</string>
+    <string name="mac_desktop_check_dev_on">Đã bật</string>
+    <string name="mac_desktop_check_dev_off">Đang tắt: bật trong Giới thiệu điện thoại (chạm Số bản dựng 7 lần) để dùng ADB và scrcpy</string>
+    <string name="mac_desktop_check_adb">Gỡ lỗi USB</string>
+    <string name="mac_desktop_check_adb_on">Đã bật</string>
+    <string name="mac_desktop_check_adb_off">Đang tắt: bật Gỡ lỗi USB trong Tùy chọn nhà phát triển để scrcpy kết nối từ máy tính</string>
+    <string name="mac_desktop_check_display">Màn hình ngoài</string>
+    <string name="mac_desktop_check_display_found">Đã kết nối: %1$s</string>
+    <string name="mac_desktop_check_display_none">Chưa kết nối — cắm cáp USB-C HDMI/DP hoặc chạy scrcpy trên máy tính</string>
+
+    <string name="mac_desktop_setup_heading">Thiết lập máy tính (scrcpy)</string>
+    <string name="mac_desktop_setup_body">Cài scrcpy (khuyên dùng v3.3 trở lên) và ADB trên máy tính, sau đó kết nối điện thoại qua USB hoặc ADB không dây. Bật Desktop trên máy tính hoặc chạm Bắt đầu trước khi chạy lệnh có độ phân giải tùy chỉnh. Chọn hệ điều hành máy tính ở góc trên bên phải khung lệnh:</string>
+    <string name="mac_desktop_setup_install_label">Cài đặt scrcpy</string>
+    <string name="mac_desktop_setup_linux_note">Nếu bản phân phối Linux cài sẵn scrcpy cũ hơn (&lt; 3.3), hãy tải bản mới nhất từ GitHub.</string>
+    <string name="mac_desktop_setup_releases">Mở trang phát hành scrcpy</string>
+    <string name="mac_desktop_setup_done">Tôi đã cài scrcpy</string>
+    <string name="mac_desktop_setup_reopen">Hướng dẫn thiết lập máy tính</string>
+    <string name="mac_desktop_setup_reopen_detail">Hướng dẫn cài scrcpy &amp; ADB (chạm để xem lại)</string>
+
+    <string name="mac_desktop_launch_heading">Khởi chạy &amp; lệnh</string>
+    <string name="mac_desktop_launch_cmd_label">Lệnh khởi chạy</string>
+    <string name="mac_desktop_launch_tip_macos">Dùng Right Option làm phím tắt riêng của scrcpy để Cmd, Ctrl và Left Option được gửi vào macOS. Nếu scrcpy báo có nhiều thiết bị ADB (ví dụ USB + không dây), hãy thêm -d (USB) hoặc -e (không dây).</string>
+    <string name="mac_desktop_launch_tip_pc">Dùng Right Ctrl làm phím tắt riêng của scrcpy để Ctrl, Alt và Super/Win được gửi vào macOS. Nếu scrcpy báo có nhiều thiết bị ADB (ví dụ USB + không dây), hãy thêm -d (USB) hoặc -e (không dây).</string>
+    <string name="mac_desktop_launch_external_note">Kết nối màn hình USB-C HDMI/DP hoặc bật DeX / chế độ desktop, sau đó chạm Bắt đầu. macOS sẽ tự chuyển sang màn hình ngoài và biến màn hình điện thoại thành trackpad.</string>
+    <string name="mac_desktop_copy">Sao chép</string>
+    <string name="mac_desktop_copied">Đã sao chép</string>
+    <string name="mac_desktop_share">Chia sẻ</string>
+    <string name="mac_desktop_share_title">Chia sẻ lệnh scrcpy</string>
+    <string name="mac_desktop_start">Bắt đầu</string>
+    <string name="mac_desktop_restarting">Đang khởi động lại macOS…</string>
+
+    <string name="mac_desktop_options_heading">Hiển thị &amp; đầu vào</string>
+    <string name="mac_desktop_enable">Bật Desktop trên máy tính</string>
+    <string name="mac_desktop_enable_on">Dùng độ phân giải và tùy chọn đầu vào bên dưới khi macOS khởi động</string>
+    <string name="mac_desktop_enable_off">Đang tắt: dùng kích thước màn hình mặc định hoặc màn hình ngoài</string>
+    <string name="mac_desktop_resolution">Độ phân giải &amp; tỉ lệ</string>
+    <string name="mac_desktop_resolution_auto_detail">Tự động · khớp màn hình đích (%1$s)</string>
+    <string name="mac_desktop_resolution_custom_detail">Tùy chỉnh · %1$s</string>
+    <string name="mac_desktop_custom_title">Độ phân giải tùy chỉnh</string>
+    <string name="mac_desktop_custom_hint">Điểm ảnh ngang (rộng 640–3840, cao 480–2560, làm tròn số chẵn)</string>
+    <string name="mac_desktop_custom_width">Chiều rộng (px)</string>
+    <string name="mac_desktop_custom_height">Chiều cao (px)</string>
+
+    <string name="mac_desktop_mode">Chế độ kết nối</string>
+    <string name="mac_desktop_mode_virtual_uhid">Màn hình ảo + UHID</string>
+    <string name="mac_desktop_mode_virtual_uhid_desc">Cửa sổ máy tính toàn màn hình đúng tỉ lệ với bàn phím &amp; chuột phần cứng UHID (Android 15+)</string>
+    <string name="mac_desktop_mode_mirror_uhid">Phản chiếu + UHID</string>
+    <string name="mac_desktop_mode_mirror_uhid_desc">Đầy đủ bàn phím &amp; chuột UHID trên Android 11–14 (tắt màn hình điện thoại)</string>
+    <string name="mac_desktop_mode_virtual_sdk">Màn hình ảo (SDK)</string>
+    <string name="mac_desktop_mode_virtual_sdk_desc">Cửa sổ máy tính ảo với chuột &amp; bàn phím SDK (Android 10–14)</string>
+    <string name="mac_desktop_mode_mirror_sdk">Phản chiếu (SDK)</string>
+    <string name="mac_desktop_mode_mirror_sdk_desc">Phản chiếu tương thích kèm đầu vào SDK cho Android 8.0–9</string>
+    <string name="mac_desktop_mode_external">Màn hình ngoài / DeX</string>
+    <string name="mac_desktop_mode_external_desc">Xuất trực tiếp USB-C HDMI/DP, DeX hoặc màn hình desktop nhà phát triển không cần scrcpy</string>
+
+    <string name="mac_desktop_video_codec">Codec video</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">Hiệu suất nén cao hơn giúp chữ và dải màu sắc nét (khuyên dùng nếu được hỗ trợ)</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">Tương thích rộng nhất với các thiết bị cũ</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">Hiệu suất nén cao nhất trên thiết bị có bộ mã hóa AV1 phần cứng</string>
+
+    <string name="mac_desktop_video_bitrate">Tốc độ bit video</string>
+    <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
+    <string name="mac_desktop_video_bitrate_24_desc">Băng thông thấp — phù hợp ADB không dây</string>
+    <string name="mac_desktop_video_bitrate_40">40 Mbps</string>
+    <string name="mac_desktop_video_bitrate_40_desc">Cân bằng độ nét và màu sắc (khuyên dùng)</string>
+    <string name="mac_desktop_video_bitrate_60">60 Mbps</string>
+    <string name="mac_desktop_video_bitrate_60_desc">Chất lượng cao cho QHD / WQXGA qua USB</string>
+    <string name="mac_desktop_video_bitrate_80">80 Mbps</string>
+    <string name="mac_desktop_video_bitrate_80_desc">Độ trung thực tối đa qua USB</string>
+
+    <string name="mac_desktop_full_range_color">Màu BT.709 dải đầy đủ</string>
+    <string name="mac_desktop_full_range_color_on">Yêu cầu xuất BT.709 đầy đủ 0–255 để giảm bạc màu (color-range=1, color-standard=1)</string>
+    <string name="mac_desktop_full_range_color_off">Dùng dải màu và ma trận mặc định của bộ mã hóa</string>
+
+    <string name="mac_desktop_swap_alt_cmd">Đổi chỗ Alt ↔ Cmd</string>
+    <string name="mac_desktop_swap_alt_cmd_on">Alt hoạt động như Command (⌘) và Meta/Win hoạt động như Option (⌥) — tiện cho bàn phím Windows/Linux</string>
+    <string name="mac_desktop_swap_alt_cmd_off">Ánh xạ chuẩn: Alt → Option (⌥), Meta/Win/Cmd → Command (⌘)</string>
+    <string name="mac_desktop_natural_scroll">Cuộn tự nhiên</string>
+    <string name="mac_desktop_natural_scroll_on">Hướng cuộn theo chiều ngón tay trên trackpad</string>
+    <string name="mac_desktop_natural_scroll_off">Hướng cuộn chuẩn của con lăn chuột máy tính</string>
+    <string name="mac_desktop_hide_overlay">Ẩn nút bàn phím nổi</string>
+    <string name="mac_desktop_hide_overlay_on">Ẩn nút ⌨ nổi khi đang kết nối bàn phím vật lý</string>
+    <string name="mac_desktop_hide_overlay_off">Giữ nút ⌨ nổi trên màn hình khi được bật trong Cài đặt</string>
+    <string name="mac_desktop_forward_audio">Chuyển âm thanh sang máy tính</string>
+    <string name="mac_desktop_forward_audio_on">Truyền âm thanh macOS qua scrcpy ra loa máy tính</string>
+    <string name="mac_desktop_forward_audio_off">Giữ âm thanh trên điện thoại (--no-audio)</string>
+    <string name="mac_desktop_turn_screen_off">Tắt màn hình điện thoại</string>
+    <string name="mac_desktop_turn_screen_off_on">Tắt màn hình điện thoại khi đang phản chiếu (--turn-screen-off)</string>
+    <string name="mac_desktop_turn_screen_off_off">Giữ màn hình điện thoại sáng khi đang phản chiếu</string>
+    <string name="mac_desktop_footer">Độ phân giải và tỉ lệ khung hình áp dụng khi macOS khởi động hoặc khởi động lại.</string>
+
+    <string name="mac_desktop_restart_title">Khởi động lại macOS ở %1$s?</string>
+    <string name="mac_desktop_restart_body">macOS hiện đang chạy ở %1$s. Khởi động lại ngay để áp dụng độ phân giải và tỉ lệ mới?</string>
+    <string name="mac_desktop_restart_body_unknown">macOS đã chạy từ phiên trước. Khởi động lại ngay để áp dụng %1$s?</string>
+    <string name="mac_desktop_restart_now">Khởi động lại &amp; Bắt đầu</string>
+    <string name="mac_desktop_open_without_restart">Mở phiên hiện tại</string>
+</resources>

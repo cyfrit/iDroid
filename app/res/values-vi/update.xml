@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- Cập nhật của ứng dụng: giới hạn lượt gọi GitHub theo địa chỉ IP (UpdateCheck). -->
+    <string name="update_rate_limited">GitHub đã trả lời tối đa số lượt kiểm tra cho phép trong một giờ từ mạng này (dùng chung khi ở sau cùng một địa chỉ IP, ví dụ VPN). Vui lòng thử lại sau.</string>
+</resources>

@@ -11,6 +11,7 @@
 #import <Metal/Metal.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <objc/message.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -123,6 +124,13 @@ int main(void) {
       rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
       id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
       [re setRenderPipelineState:pipelines[i]];
+      // cameracaptured sends this Metal SPI to the installed bundle (#3579).
+      // With alpha testing disabled the reference must leave the pixels unchanged.
+      if (i == 0) {
+        SEL reference = NSSelectorFromString(@"setAlphaTestReferenceValue:");
+        if (![re respondsToSelector:reference]) return fail("missing setAlphaTestReferenceValue:", nil);
+        ((void (*)(id, SEL, float))objc_msgSend)(re, reference, 0.25f);
+      }
       [re setVertexBuffer:vb offset:0 atIndex:0];
       [re setFragmentBuffer:ub offset:0 atIndex:0];
       [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

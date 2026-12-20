@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LiangKam <lweijin87@gmail.com>
+Date: Thu, 17 Dec 2026 12:51:53 +0800
+Subject: [PATCH] bundle: expand direct OpenGL ES triangle fans into indexed
+ triangles
+
+Upstream-Status: Pending
+Signed-off-by: LiangKam <lweijin87@gmail.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm | 58 ++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 99ce1840c742ff20feee1462c804b208b4af8c62..8b227a8d42185fb076e700c2e97fdb6eea60eb76 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -52,6 +52,7 @@
+  * and are logged (RgfxUnsupported.h).
+  */
+ 
++#include <TargetConditionals.h>
+ #import "RgfxCommandObjects.h"
+ #include "RgfxLogOnce.hpp"
+ #import "RgfxBuffer.h"
+@@ -4999,10 +5000,55 @@ RGFX_LOG_UNRECOGNIZED
+ 
+ // --- draws -------------------------------------------------------------------
+ 
++#if TARGET_OS_IOS
++// AppleMetalGLRenderer uses private primitive 6 for glDrawArrays(GL_TRIANGLE_FAN).
++// Keep the original vertex IDs and winding. Each triangle ends with its new rim
++// vertex, so the last provoking vertex stays the same as in the fan.
++- (void)rgfxDrawFanFrom:(NSUInteger)start
++                  count:(NSUInteger)count
++              instances:(NSUInteger)instances
++           baseInstance:(NSUInteger)base
++{
++	if (count < 3 || !instances)
++		return;
++	id<MTLDevice> device = _device;
++	if (start > INT32_MAX || count > UINT32_MAX - start ||
++	    count - 2 > device.maxBufferLength / (3 * sizeof(uint32_t)))
++		return;
++	NSUInteger n = (count - 2) * 3;
++	id<MTLBuffer> indices = [device newBufferWithLength:n * sizeof(uint32_t)
++	                                           options:MTLResourceStorageModeShared];
++	if (!indices)
++		return;
++	uint32_t *out = static_cast<uint32_t *>(RgfxBufferContents(indices));
++	if (!out)
++		return;
++	for (uint32_t i = 1; i < count - 1; ++i) {
++		*out++ = 0;
++		*out++ = i;
++		*out++ = i + 1;
++	}
++	[self drawIndexedPrimitives:MTLPrimitiveTypeTriangle
++	                  indexCount:n
++	                   indexType:MTLIndexTypeUInt32
++	                 indexBuffer:indices
++	           indexBufferOffset:0
++	               instanceCount:instances
++	                  baseVertex:static_cast<NSInteger>(start)
++	                baseInstance:base];
++}
++#endif
++
+ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+            vertexStart:(NSUInteger)vertexStart
+            vertexCount:(NSUInteger)vertexCount
+ {
++#if TARGET_OS_IOS
++	if (static_cast<uint64_t>(primitiveType) == 6) {
++		[self rgfxDrawFanFrom:vertexStart count:vertexCount instances:1 baseInstance:0];
++		return;
++	}
++#endif
+ 	[self rgfxNoteDrawWrites];
+ 	_enc->renderDrawPrimitives(static_cast<uint64_t>(primitiveType), vertexStart, vertexCount);
+ }
+@@ -5011,6 +5057,12 @@ RGFX_LOG_UNRECOGNIZED
+            vertexCount:(NSUInteger)vertexCount
+          instanceCount:(NSUInteger)instanceCount
+ {
++#if TARGET_OS_IOS
++	if (static_cast<uint64_t>(primitiveType) == 6) {
++		[self rgfxDrawFanFrom:vertexStart count:vertexCount instances:instanceCount baseInstance:0];
++		return;
++	}
++#endif
+ 	[self rgfxNoteDrawWrites];
+ 	_enc->renderDrawPrimitivesInstances(static_cast<uint64_t>(primitiveType), vertexStart,
+ 	                                    vertexCount, instanceCount);
+@@ -5021,6 +5073,12 @@ RGFX_LOG_UNRECOGNIZED
+          instanceCount:(NSUInteger)instanceCount
+           baseInstance:(NSUInteger)baseInstance
+ {
++#if TARGET_OS_IOS
++	if (static_cast<uint64_t>(primitiveType) == 6) {
++		[self rgfxDrawFanFrom:vertexStart count:vertexCount instances:instanceCount baseInstance:baseInstance];
++		return;
++	}
++#endif
+ 	[self rgfxNoteDrawWrites];
+ 	_enc->renderDrawPrimitivesBase(static_cast<uint64_t>(primitiveType), vertexStart, vertexCount,
+ 	                               instanceCount, baseInstance);

@@ -121,13 +121,19 @@ test('pruneCaches deletes selected caches, ignores 404, and respects dryRun', as
     const dry = await pruneCaches({ github, context, core, dryRun: true });
     assert.equal(dry.deletedCount, 2);
     assert.deepEqual(deleted, []);
+    assert.match(logs.at(-1), /- After: \*\*2\*\* caches \(\*\*20\.0 MiB\*\*\)/);
 
     // Real run deletes #3 and tolerates 404 on #4 without warning or failing.
     const res = await pruneCaches({ github, context, core, dryRun: false });
     assert.deepEqual(deleted, [3]);
     assert.equal(res.deletedCount, 1);
+    assert.equal(res.deletedBytes, 10 * 1024 * 1024);
     assert.equal(res.failedCount, 0);
     assert.equal(warnings.length, 0);
+    const summary = logs.at(-1);
+    assert.match(summary, /- After: \*\*2\*\* caches \(\*\*20\.0 MiB\*\*\)/);
+    assert.match(summary, /- Already gone: \*\*1\*\* cache/);
+    assert.match(summary, /\| gpu-linux \| 4 \(40\.0 MiB\) \| 2 \(20\.0 MiB\) \| 1 \| 1 \| 10\.0 MiB \|/);
 });
 
 test('pruneCaches warns on non-404 delete errors, continues, and handles wrapped pages', async () => {
@@ -163,6 +169,7 @@ test('pruneCaches warns on non-404 delete errors, continues, and handles wrapped
     assert.deepEqual(deleted, [4]);
     assert.equal(res.deletedCount, 1);
     assert.equal(res.failedCount, 1);
+    assert.match(logs.at(-1), /- After: \*\*3\*\* caches \(\*\*30\.0 MiB\*\*\)/);
     assert.equal(warnings.length, 1);
     assert.match(logs.join('\n'), /1 failed/);
 });

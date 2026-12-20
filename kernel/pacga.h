@@ -20,6 +20,15 @@ namespace idroid::pacga {
 // PACGA Xd, Xn, Xm|SP.
 inline bool is_pacga(uint32_t insn) { return (insn & 0xffe0fc00u) == 0x9ac03000u; }
 
+// SoftPacga UDF #(1<<15 | m<<10 | n<<5 | d) emitted by fwprep for cores that disagree on PACGA
+// (tools/fwprep/cache.go: Options.SoftPacga).
+inline bool is_soft_pacga(uint32_t insn) { return (insn & 0xffff8000u) == 0x8000u; }
+
+// Decodes a SoftPacga UDF back to its A64 PACGA Xd, Xn, Xm|SP encoding; other words pass through.
+inline uint32_t decode_soft_pacga(uint32_t insn) {
+  return is_soft_pacga(insn) ? (0x9ac03000u | (((insn >> 10) & 31u) << 16) | (insn & 0x3ffu)) : insn;
+}
+
 // The keyed 32-bit code of (pointer, modifier) in the upper half of the result: SipHash-2-4
 // of the two words with the 128-bit key.
 uint64_t code(const uint64_t key[2], uint64_t pointer, uint64_t modifier);

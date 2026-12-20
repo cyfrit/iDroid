@@ -41,7 +41,7 @@ public final class SetupActivity extends Activity {
 
     /** An extra: the guide starts at the firmware step (a device whose system Settings deleted). */
     static final String FIRMWARE_STEP = "dev.idroid.panel.setup.FIRMWARE";
-    /** Opens at the GPU step: a boot was refused there being no GPU to draw it (Kernel.gpuRequired). */
+    /** Opens at the GPU step after a host startup failure (Kernel.gpuRequired). */
     static final String GPU_STEP = "dev.idroid.panel.setup.GPU";
 
     private Ui ui;
@@ -54,10 +54,10 @@ public final class SetupActivity extends Activity {
     private ScrollView scroll;
     private Button back, next;
 
-    /** The GPU's answer, once asked (it takes a few seconds), and the device it was asked for: a watch's can differ. */
-    private static Gpu.Probe gpu;
-    private static Device gpuFor;
-    private static boolean probing;
+    // A new guide after a failed boot must not reuse an earlier guide's verdict.
+    private Gpu.Probe gpu;
+    private Device gpuFor;
+    private boolean probing;
 
     // The firmware step's moving parts, updated in place while a download runs.
     private ProgressBar progress;
@@ -68,10 +68,12 @@ public final class SetupActivity extends Activity {
     private boolean switching;
     /** 向导页同样使用粘性全屏；null 仅在 attach 前。 */
     private ImmersiveMode immersive;
+    private int appliedThemeMode = ThemePrefs.SYSTEM;
 
     @Override
     protected void attachBaseContext(android.content.Context base) {
-        super.attachBaseContext(AppLanguage.wrap(base));
+        appliedThemeMode = ThemePrefs.mode(base);
+        super.attachBaseContext(AppLanguage.wrap(ThemePrefs.wrap(base)));
     }
 
     @Override
@@ -144,7 +146,8 @@ public final class SetupActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!isFinishing() && AppLanguage.needsRefresh(this)) {
+        if (!isFinishing() && (AppLanguage.needsRefresh(this)
+                || appliedThemeMode != ThemePrefs.mode(this))) {
             recreate();
             return;
         }
@@ -434,11 +437,7 @@ public final class SetupActivity extends Activity {
             button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
     }
 
-    /**
-     * The guide was opened because a boot was refused for want of a GPU (GPU_STEP): the GPU
-     * step offers the choice then whatever the probe answers now, which starts the host
-     * without all a boot needs of it.
-     */
+    /** A failed boot can be retried directly if this device passes the independent check. */
     private boolean bootRefused() {
         return getIntent().getBooleanExtra(GPU_STEP, false) && Device.current(this) == opened;
     }
@@ -451,6 +450,27 @@ public final class SetupActivity extends Activity {
         return Gpu.cpuAllowed(this, Kernel.home(this));
     }
 
+    /**
+     * The way to chooseCpu, as the page's last and least word: a small line under all the
+     * step says, not a button beside its verdict. There for who looks for it, and nothing
+     * that reads as the next thing to press.
+     */
+    private void offerCpu() {
+        TextView link = text(body, getString(R.string.gpu_cpu_anyway), 13, GREY);
+        link.setPaintFlags(link.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+        link.setAlpha(0.7f);
+        link.setPadding(0, dp(32), 0, dp(16));  // apart from what is above, and tall enough to touch
+        link.setOnClickListener(v -> chooseCpu());
+    }
+
+    /**
+     * To who had iOS running here before: why it does not start now. Versions before drew on
+     * the CPU without asking, and the system that worked yesterday is refused today.
+     */
+    private void sayWhatChanged() {
+        if (Kernel.hasFirmware(this)) text(body, words(getText(R.string.gpu_required_before)), 15, WHITE);
+    }
+
     /** Seconds before CPU rendering can be confirmed: the time its dialog takes to read. */
     private static final int CPU_CONFIRM_SECONDS = 8;
 
@@ -460,12 +480,19 @@ public final class SetupActivity extends Activity {
      * that the stutter that follows is known for the device's and not taken for a bug.
      */
     private void chooseCpu() {
-        android.app.AlertDialog dialog = Dialogs.builder(this)
+        Dialogs.Modal dialog = Dialogs.builder(this)
                 .setTitle(R.string.gpu_cpu_title)
                 .setMessage(words(getText(R.string.gpu_cpu_detail)))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.gpu_cpu_confirm, (d, which) -> {
                     Gpu.chooseCpu(this, true);
+                    if (bootRefused()) {
+                        // A system that was set up and in use: it starts, with no more of the
+                        // guide to go through, which was gone through when it was installed.
+                        startActivity(new Intent(this, MainActivity.class));
+                        finish();
+                        return;
+                    }
                     if (!probing) gpu = null;  // asked again: a host for the wallpapers alone now counts
                     render();
                 })
@@ -505,7 +532,7 @@ public final class SetupActivity extends Activity {
                 gpu = p;
                 gpuFor = asked;
                 probing = false;
-                if (!isFinishing()
+                if (!isFinishing() && !isDestroyed()
                         && (step == Step.GPU || step == Step.FIRMWARE))
                     render();
             });
@@ -514,7 +541,8 @@ public final class SetupActivity extends Activity {
 
     private void gpu() {
         title.setText(words(getText(R.string.gpu_title)));
-        text(body, getString(R.string.gpu_body), 16, WHITE);
+        if (bootRefused()) text(body, words(getText(R.string.gpu_start_failed)), 16, WHITE);
+        else if (gpu != Gpu.Probe.FAILED) text(body, getString(R.string.gpu_body), 16, WHITE);
         boolean allowed = cpuAllowed();
         if (!Gpu.supportsHost()) {
             if (allowed) {
@@ -522,8 +550,9 @@ public final class SetupActivity extends Activity {
                 if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             } else {
                 item(R.string.gpu_title, getString(R.string.gpu_required_android), RED);
+                sayWhatChanged();
                 offerCancelDownload();
-                flat(button(body, getString(R.string.gpu_cpu_anyway), v -> chooseCpu()));
+                offerCpu();
                 next.setEnabled(false);
             }
             return;
@@ -537,28 +566,23 @@ public final class SetupActivity extends Activity {
             next.setEnabled(false);
             return;
         }
-        int appsMsg = Device.current(this) == Device.WATCH ? R.string.gpu_apps : R.string.gpu_apps_device;
-        int servicesMsg = Device.current(this) == Device.PAD ? R.string.gpu_pad_services : R.string.gpu_services;
-        // A device whose GPU cannot draw for iOS is not supported: the guide ends here, with
-        // what the host said for a report of the GPU, unless CPU rendering is chosen.
-        boolean blocked = (gpu.cpuRendering() || bootRefused()) && !allowed;
+        // Require a working GPU or explicit CPU consent, including after an inconclusive check.
+        boolean blocked = gpu.cpuRendering() && !allowed;
         if (firmwareNext && !blocked) {
             firmwareNext = false;
             go(Step.FIRMWARE);
             return;
         }
-        int what = blocked ? (gpu == Gpu.Probe.NO_HOST ? R.string.gpu_required_build : R.string.gpu_unsupported)
-                : gpu == Gpu.Probe.YES ? R.string.gpu_ok
-                : gpu == Gpu.Probe.EXPERIMENTAL ? R.string.gpu_experimental
-                : gpu == Gpu.Probe.APPS ? appsMsg
-                : gpu == Gpu.Probe.SERVICES ? servicesMsg
-                : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
+        int what = gpu.message(Device.current(this), allowed);
         int color = blocked ? RED : gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN
                 : gpu == Gpu.Probe.EXPERIMENTAL ? BLUE : AMBER;
         item(R.string.gpu_title, getString(what), color);
-        if (gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED) {
-            if (blocked) text(body, getString(R.string.gpu_required_report), 14, GREY);
-            else if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
+        boolean unsupported = blocked && gpu != Gpu.Probe.FAILED;
+        if (unsupported) sayWhatChanged();
+        if (gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED || gpu == Gpu.Probe.FAILED) {
+            if (unsupported) text(body, getString(R.string.gpu_required_report), 14, GREY);
+            else if (allowed && Device.current(this) == Device.PHONE)
+                text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             String detail = Gpu.probeDetail(this, gpu);
             text(body, detail, 14, GREY);
             Button copy = button(body, getString(R.string.gpu_copy), null);
@@ -568,10 +592,29 @@ public final class SetupActivity extends Activity {
                 copy.setText(R.string.phantom_copied);
             });
         }
+        if (gpu == Gpu.Probe.FAILED) {
+            View.OnClickListener retry = v -> {
+                gpu = null;
+                render();
+            };
+            if (allowed) button(body, getString(R.string.retry), retry);
+            else {
+                next.setText(R.string.retry);
+                next.setOnClickListener(retry);
+            }
+        }
         if (blocked) {
             offerCancelDownload();
-            flat(button(body, getString(R.string.gpu_cpu_anyway), v -> chooseCpu()));
-            next.setEnabled(false);
+            offerCpu();
+            if (unsupported) next.setEnabled(false);
+        } else if (bootRefused() && Kernel.hasFirmware(this)) {
+            next.setText(words(getText(R.string.first_boot_start)));
+            next.setOnClickListener(v -> {
+                startActivity(new Intent(this, MainActivity.class));
+                finish();
+            });
+            // The check runs without a display. Keep a way out if full boots keep failing.
+            if (!allowed) offerCpu();
         }
     }
 
@@ -660,7 +703,7 @@ public final class SetupActivity extends Activity {
         shownStaging = hasStaging();
         if (!shownStaging) return;
         Device device = Device.current(this);
-        button(body, getString(R.string.staging_clean), v -> new android.app.AlertDialog.Builder(this)
+        button(body, getString(R.string.staging_clean), v -> Dialogs.builder(this)
                 .setTitle(getString(R.string.staging_title, device.name))
                 .setMessage(R.string.staging_detail)
                 .setNegativeButton(android.R.string.cancel, null)

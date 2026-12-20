@@ -1,0 +1,16 @@
+bulk extended count: 1
+bulk returned common: 0x8a000001
+bulk returned fork: 0x14
+bulk name: entry
+bulk linkid equals fileid: 1
+bulk linkid nonzero: 1
+bulk relpath absolute: 1
+bulk relpath ends with name: 1
+bulk relpath length: 1
+bulk without extended option count: 1
+bulk without extended option fork: 0x14
+bulk missing returned attrs: -22
+bulk missing name: -22
+bulk volume group: -22
+bulk entries after invalid requests: 1
+end: reached

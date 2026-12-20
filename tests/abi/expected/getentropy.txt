@@ -1,0 +1,11 @@
+nothing: r=0 errno=0
+256 bytes: r=0 errno=0
+256 bytes filled: yes
+to the last of them: yes
+and no further: yes
+257 bytes: r=-1 errno=22
+a buffer that is nobody's: r=-1 errno=14
+nothing into such a buffer: r=0 errno=0
+257 bytes into such a buffer: r=-1 errno=22
+no buffer: r=-1 errno=14
+end: reached

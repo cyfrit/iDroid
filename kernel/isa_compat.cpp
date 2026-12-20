@@ -49,6 +49,7 @@ namespace {
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
 std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
+bool g_soft_pacga = false;
 std::array<uint64_t, 2> g_generic_key;
 
 fpsimd_context* fp_context(mcontext_t& m) {
@@ -300,7 +301,8 @@ bool emulates_address_pac() { return g_address_pac; }
 bool emulates_generic_pac() { return g_generic_pac; }
 const uint64_t* generic_key() { return g_generic_key.data(); }
 void set_pacga_stubs(bool on) { g_pacga_stubs = on; }
-bool pacga_stubs() { return g_generic_pac && g_pacga_stubs; }
+void set_soft_pacga(bool on) { g_soft_pacga = on; }
+bool pacga_stubs() { return (g_generic_pac || g_soft_pacga) && g_pacga_stubs; }
 
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
@@ -377,8 +379,14 @@ bool emulate(ucontext_t* uc) {
   }
   // PACGA where fwprep found the host's cores to disagree on it: UDF #(1<<15 | m<<10 | n<<5 | d), in
   // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
-  if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
-    return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
+  if (pacga::is_soft_pacga(insn) && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint) {
+    const uint64_t site = m.pc;
+    generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
+    if (pacga_stubs()) loader::patch_pacga(site, insn);
+    return true;
+  }
+  // Another thread may have rewritten a shared-cache PACGA or SoftPacga UDF to its stub after this thread trapped.
+  if (pacga_stubs() && loader::is_pacga_branch(m.pc, insn)) return true;
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
@@ -391,15 +399,13 @@ bool emulate(ucontext_t* uc) {
     const unsigned rm = (insn >> 16) & 31;
     if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
     // This one is done; the next run at this site takes a stub instead, where it can.
-    if (g_pacga_stubs) loader::patch_pacga(m.pc, insn);
+    if (pacga_stubs()) loader::patch_pacga(m.pc, insn);
     m.pc += 4;
     return true;
   }
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
-  // Another thread may have rewritten a shared-cache PACGA to its stub after this thread trapped.
-  if (g_generic_pac && g_pacga_stubs && loader::is_pacga_branch(m.pc, insn)) return true;
   return rewritten_meanwhile(m.pc);
 }
 

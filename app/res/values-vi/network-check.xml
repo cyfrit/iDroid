@@ -1,0 +1,30 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_lan">Mạng cục bộ</string>
+    <string name="net_lan_on">Đã cho phép · Quản lý quyền trong cài đặt Android</string>
+    <string name="net_lan_off">Cho phép ứng dụng khách kết nối thiết bị trong mạng cục bộ của bạn</string>
+    <string name="net_check">Chẩn đoán mạng</string>
+    <string name="net_check_detail">Kiểm tra kết nối Android, DNS và HTTPS của hệ thống khách</string>
+    <string name="net_host">Android · %s</string>
+    <string name="net_validated">Internet đã xác minh</string>
+    <string name="net_unverified">Internet chưa xác minh</string>
+    <string name="net_unknown">Không rõ trạng thái</string>
+    <string name="net_offline">Không có mạng hoạt động</string>
+    <string name="net_consent">Chưa kiểm tra mạng hệ thống khách. Chạy kiểm tra bên trong %1$s? Quá trình sẽ kiểm tra giao diện mạng, phân giải example.com và gửi yêu cầu HTTPS HEAD tới https://example.com/ không kèm cookie, thông tin đăng nhập hay tệp tin. Trang web sẽ thấy địa chỉ IP công khai của bạn.</string>
+    <string name="net_run">Chạy kiểm tra</string>
+    <string name="net_not_running">Chưa kiểm tra hệ thống khách. Hãy khởi động hệ thống đã chọn rồi thử lại.</string>
+    <string name="net_unavailable">Không có kết quả từ hệ thống khách. Hãy kiểm tra hệ thống khách đang chạy phiên bản mới nhất của trình trợ giúp iDroid.</string>
+    <string name="net_in_progress">Đang kiểm tra %s…</string>
+    <string name="net_busy">Đang có lượt kiểm tra khác chạy trong %s. Vui lòng thử lại sau.</string>
+    <string name="net_previous">Lần kiểm tra trước\n\n%s</string>
+    <string name="net_report">%1$s · example.com\nGiao diện (en0 IPv4) · %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">Đạt</string>
+    <string name="net_failed">Thất bại</string>
+    <string name="net_timeout">Hết thời gian chờ</string>
+    <string name="net_skipped">Chưa kiểm tra</string>
+    <string name="net_http">Đã kết nối, máy chủ trả về mã không phải 2xx</string>
+    <string name="net_tls">Lỗi TLS hoặc chứng chỉ</string>
+    <string name="net_context">VPN · %1$s\nDNS riêng tư · %2$s</string>
+    <string name="net_enabled">Bật</string>
+    <string name="net_disabled">Tắt</string>
+</resources>

@@ -1,0 +1,24 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="phone_display">Anzeige</string>
+    <string name="display_next_boot">Gilt beim nächsten Start des iPhones.</string>
+    <string name="phone_zoom">Schnittstellengröße</string>
+    <string name="phone_quality">Darstellungsqualität</string>
+    <string name="phone_quality_no_clock">keine Uhr in der Statusleiste</string>
+    <string name="phone_pixel_perfect">Pixelgenaue Anzeige</string>
+    <string name="phone_pixel_perfect_detail">Zentriert die iPhone-Anzeige 1:1 mit schwarzen Balken, wenn sie passt. Skaliert sie herunter, um in kleinere Fenster zu passen.</string>
+    <string name="phone_points">%1$d pt breit · weniger Punkte vergrößern die Oberfläche</string>
+    <string name="phone_points_native">%1$d pt breit · entspricht der Auflösung dieses Bildschirms bei 3×</string>
+    <string name="phone_points_auto">Auto · %1$d pt (%2$s bei %3$d×, passt auf den Bildschirm)</string>
+    <string name="phone_points_auto_native">Auto · %1$d pt (%2$s bei %3$d×, nativ 1:1)</string>
+    <string name="phone_points_auto_min">Auto · %1$d pt (%2$s bei %3$d×, kleinste Breite)</string>
+    <string name="phone_points_auto_fallback">Auto · %1$d pt (%2$s bei %3$d×)</string>
+    <string name="phone_points_auto_cpu">Auto · %1$d pt (%2$s bei 2× CPU)</string>
+    <string name="phone_next_boot">Gespeichert. Beende iDroid in den Android-App-Einstellungen und öffne es neu, um die Änderung anzuwenden. Standard ist 390 pt bei 3×.</string>
+    <string name="phone_quality_auto">Auto · 2× mit Android-Energiesparmodus beim Start, sonst 3×</string>
+    <string name="settings_dynamic_island">Dynamic Island</string>
+    <string name="settings_dynamic_island_off">Aus</string>
+    <string name="settings_dynamic_island_activities">Mit Live-Aktivitäten</string>
+    <string name="settings_dynamic_island_always">Immer</string>
+    <string name="settings_dynamic_island_detail">iOS zeigt seine eigene Dynamic Island dort, wo das iPhone 14 seine Notch hat, passend zur Oberfläche. Mit Live-Aktivitäten erscheint die Insel nur, während eine läuft; „Immer“ zeigt die Pille auch im Ruhezustand, wie auf einem iPhone. Gilt beim nächsten Start des iPhones.</string>
+</resources>

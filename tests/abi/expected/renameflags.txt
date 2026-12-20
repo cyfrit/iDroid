@@ -1,0 +1,11 @@
+no flags: r=0 errno=0 a=no b=yes
+RENAME_EXCL: r=0 errno=0 a=no b=yes
+RENAME_NOFOLLOW_ANY: r=0 errno=0 a=no b=yes
+the reserved 0x8: r=-1 errno=22 a=yes b=no
+0x40: r=-1 errno=22 a=yes b=no
+0x100: r=-1 errno=22 a=yes b=no
+0x80000000: r=-1 errno=22 a=yes b=no
+RENAME_EXCL and 0x100: r=-1 errno=22 a=yes b=no
+0x100 of a name that is not there: r=-1 errno=22
+no flags of a name that is not there: r=-1 errno=2
+end: reached

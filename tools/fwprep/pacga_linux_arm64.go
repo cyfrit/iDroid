@@ -16,7 +16,7 @@ package main
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { kCores = 64, kRan = 1, kTraps = 2 };
+enum { kCores = 64, kAsks = 2, kRan = 1, kTraps = 2 };
 struct answer { uint64_t code; uint32_t state; };
 
 static sigjmp_buf on_trap;
@@ -24,11 +24,8 @@ static void trapped(int sig) { (void)sig; siglongjmp(on_trap, 1); }
 
 // Runs one PACGA on each core this process may use. In a child, which may move between the cores
 // and take SIGILL as it likes: the instruction is there to run only if the core has it. One
-// process and thread for all of them, since the key is the process's.
-static int ask_cores(struct answer* out) {
-  size_t len = sizeof(struct answer) * kCores;
-  struct answer* got = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  if (got == MAP_FAILED) return -1;
+// thread for all of them, and nothing here but what a child of a process with threads may call.
+static int ask_cores(struct answer* got) {
   pid_t pid = fork();
   if (pid == 0) {
     struct sigaction sa;
@@ -59,23 +56,36 @@ static int ask_cores(struct answer* out) {
   int status = -1;
   if (pid > 0)
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  return pid > 0 && status == 0 ? 0 : -1;
+}
+
+// Two children ask, one after the other. Linux has both inherit the key of the thread that forks
+// them. Huawei's 5.10.43 for the Kirins gives each new thread, and each child, a key of its own:
+// there all cores agree within a thread, and no two threads or children do. A child is enough to
+// see it, and a second thread in one is not to be had: fork() leaves it without Go's threads, and
+// pthread_create() could wait for a lock one of them held. A child that fails leaves no answers,
+// and the other's stand.
+static void ask_twice(struct answer* out) {
+  size_t len = sizeof(struct answer) * kCores * kAsks;
+  struct answer* got = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (got == MAP_FAILED) return;
+  for (int i = 0; i < kAsks; ++i)
+    if (ask_cores(got + i * kCores) != 0) memset(got + i * kCores, 0, sizeof(struct answer) * kCores);
   memcpy(out, got, len);
   munmap(got, len);
-  return pid > 0 && status == 0 ? 0 : -1;
 }
 */
 import "C"
 
-// pacgaByCore asks each core this process may run on. Empty where that fails.
+// pacgaByCore asks each core this process may run on, then each again from a second child.
+// Empty where both fail.
 func pacgaByCore() []coreCode {
-	var got [C.kCores]C.struct_answer
-	if C.ask_cores(&got[0]) != 0 {
-		return nil
-	}
+	var got [C.kCores * C.kAsks]C.struct_answer
+	C.ask_twice(&got[0])
 	var cores []coreCode
-	for cpu, a := range got {
+	for i, a := range got {
 		if a.state != 0 {
-			cores = append(cores, coreCode{cpu, uint64(a.code), a.state == C.kTraps})
+			cores = append(cores, coreCode{i % C.kCores, uint64(a.code), a.state == C.kTraps})
 		}
 	}
 	return cores

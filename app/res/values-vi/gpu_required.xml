@@ -1,0 +1,19 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS cần một GPU có thể vẽ đồ họa cho nó, nhưng GPU trên thiết bị này không đáp ứng. Dữ liệu đã cài vẫn được giữ nguyên.</string>
+    <string name="gpu_unsupported">GPU không thể vẽ đồ họa cho iOS: thiết bị này không được hỗ trợ.</string>
+    <string name="gpu_start_failed">Không thể khởi động tính năng kết xuất bằng GPU cho iOS. Các ứng dụng đã cài đặt và dữ liệu vẫn được giữ nguyên.</string>
+    <string name="gpu_check_failed">Không thể hoàn tất quá trình kiểm tra GPU. Hãy kiểm tra lại.</string>
+    <string name="gpu_required_before">Các phiên bản trước tự động chạy iOS bằng CPU mà không hỏi. Giờ bạn có thể tự chọn ở cuối trang này. Dữ liệu đã cài vẫn được giữ nguyên.</string>
+    <string name="gpu_required_android">Kết xuất phần cứng cần Android 11 trở lên: thiết bị này không được hỗ trợ.</string>
+    <string name="gpu_required_build">Bản dựng ứng dụng này không có hỗ trợ GPU.</string>
+    <string name="gpu_required_report">Để báo cáo GPU của thiết bị này, hãy sao chép thông tin chi tiết bên dưới.</string>
+    <string name="gpu_cpu_anyway">Vẫn dùng kết xuất CPU</string>
+    <string name="gpu_cpu_title">Dùng kết xuất CPU?</string>
+    <string name="gpu_cpu_detail">Khi vẽ bằng CPU thay vì GPU, iOS sẽ giật, tốc độ khung hình thấp và một số màn hình hoặc ứng dụng có thể hiển thị sai.\n\nĐây là điều bình thường, không phải lỗi: các vấn đề về tốc độ hoặc hiển thị trên thiết bị này sẽ không được xem xét.</string>
+    <string name="gpu_cpu_confirm">Vẫn sử dụng</string>
+    <string name="gpu_cpu_wait">Vẫn sử dụng (%1$d)</string>
+    <string name="settings_cpu_rendering">Kết xuất CPU (không được hỗ trợ)</string>
+    <string name="settings_cpu_rendering_detail">iOS vẫn khởi động dù GPU của thiết bị không đáp ứng. Chậm; có thể xảy ra giật hoặc lỗi hiển thị.</string>
+    <string name="settings_cpu_rendering_lighter">Để giảm tải cho CPU, iPhone được vẽ ở 2× và bật chế độ Giảm độ trong suốt của iOS. Áp dụng từ lần khởi động iPhone tiếp theo.</string>
+</resources>

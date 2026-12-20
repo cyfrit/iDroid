@@ -11,14 +11,23 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace idroid::memobj {
 
 // Creates the shared table (first process, before any fork).
 void init();
 
+// A memory entry port's kobject data: the entry's index, and above it the protections the
+// port does not give, as XNU's named entry keeps a protection of its own: an entry made read
+// only of a writable object, by its parent or from a mapping of it, is the same object here.
+// Nothing set there gives all three, as every port made without a protection does.
+inline uint64_t entry_index(uint64_t data) { return data & 0xffffffffu; }
+inline int entry_prot(uint64_t data) { return 7 & ~static_cast<int>(data >> 32); }
+
 // mach_make_memory_entry_64. *size in/out; returns a kern_return_t and the new entry's
-// send right name in *name.
+// send right name in *name. Its protection is permission's; a view of a parent may not
+// have more than the parent's (KERN_PROTECTION_FAILURE).
 int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t parent, uint32_t* name);
 
 // Whose ledger an entry's pages may be given to (mach_memory_entry_ownership): an object of
@@ -31,24 +40,32 @@ Ledger ledger_of(uint64_t index);
 
 // A port naming entry `index` is gone (its last send right was released).
 void port_gone(uint64_t index);
+// Current zero-port orphan counters and backing file length (for host tests).
+void dead_counters(int32_t* entries, int64_t* bytes);
+uint64_t backing_file_size(uint64_t index);
 
-// mach_vm_map of a memory entry (by its index, the kobject data). Returns a kern_return_t.
+// cur_prot of map_entry and map_entry_remote: 0 is the helper's default (read locally, read
+// and write remotely) unless kExactProt is set with it; with it, the low bits are the
+// protection as given, none included.
+inline constexpr int kExactProt = 0x100;
+// mach_vm_map of a memory entry (by its index, entry_index of the kobject data; the caller
+// checks the protections against entry_prot). Returns a kern_return_t.
 int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
               uint64_t offset, bool copy, int cur_prot);
 // Cross-task mach_vm_map / mach_vm_remap into another guest task (mapped lazily on first access).
 int map_entry_remote(int target_task, uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask,
                      uint32_t flags, uint64_t offset, bool copy, int cur_prot);
 int remap_remote(int target_task, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
-                 uint64_t src, bool copy, int* cur, int* max);
+                 uint64_t src, bool copy, int* cur, int* max, bool prot_inout = false);
 // Async-signal-safe SIGSEGV hook for lazily realizing cross-task mappings.
 bool on_remote_fault(uint64_t addr);
 // Releases any pending cross-task mappings owned by a dying task.
 void task_gone(int task);
 
-// mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
-// ranges map the same file; others are copied). Returns a kern_return_t.
+// mach_vm_remap within this task: share the pages or take an independent copy,
+// including when a fixed destination overlaps src. Returns a kern_return_t.
 int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
-          int* cur, int* max);
+          int* cur, int* max, bool prot_inout = false);
 
 // mach_vm_copy within this task: large aligned, non-overlapping copies use CoW for one
 // private destination mapping and stage the source before copying across writable mappings.
@@ -82,8 +99,17 @@ struct Region {
   uint64_t lo, hi, offset;
   int prot;
   bool shared;
+  uint64_t dev = 0;
+  uint64_t inode = 0;
 };
 bool region(uint64_t at, Region* out);
+// Reads the first mapped guest region ending above `at` from an open `/proc/<pid>/maps` fd
+// (used for cross-task mach_vm_region / mach_vm_region_recurse), applying the same 16 KiB
+// sub-page tail coalescing as self-task region().
+bool region_from_maps_fd(int fd, uint64_t at, Region* out);
+// Coalesces 4 KiB sub-page anonymous zero-fill tails installed inside a 16 KiB guest page
+// back into their parent private file mapping so VM region queries report guest page boundaries.
+void coalesce_subpage_tails(std::vector<Region>& regs);
 
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 void on_unmap(uint64_t addr, uint64_t len);
@@ -97,8 +123,40 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot);
 // unmaps, or changes protection on a host mapping in [vm::kGuestLo, vm::guest_hi()) must
 // call bump_maps_gen() after its final mmap/munmap/mprotect/mremap syscall completes so
 // concurrent mach_vm_region snapshots never retain pre-mutation or intermediate reservations.
+// A change that knows its range says so (bump_maps_gen(lo, hi)): a thread's snapshot then
+// stays good for the addresses no change since met, and is read again only where one did.
 inline std::atomic<uint64_t> g_maps_gen{1};
-inline void bump_maps_gen() { g_maps_gen.fetch_add(1, std::memory_order_release); }
+struct MapsChange {
+  std::atomic<uint64_t> gen{0}, lo{0}, hi{0};
+};
+inline constexpr uint64_t kMapsChanges = 512;
+inline MapsChange g_maps_changes[kMapsChanges];
+// A slot's generation while a writer fills it in. Change generations never reach it.
+inline constexpr uint64_t kMapsChangeBusy = UINT64_MAX;
+// Takes the slot of change g for its writer alone: nullptr where another writer still holds it
+// (one paused while kMapsChanges more changes went by). That change then goes unrecorded, and
+// a reader takes it as unknown. It never waits, as it may run in a signal handler.
+inline MapsChange* claim_maps_change(uint64_t g) {
+  MapsChange& c = g_maps_changes[g % kMapsChanges];
+  uint64_t cur = c.gen.load(std::memory_order_relaxed);
+  if (cur == kMapsChangeBusy ||
+      !c.gen.compare_exchange_strong(cur, kMapsChangeBusy, std::memory_order_acquire, std::memory_order_relaxed))
+    return nullptr;
+  std::atomic_thread_fence(std::memory_order_release);
+  return &c;
+}
+inline void publish_maps_change(MapsChange* c, uint64_t g, uint64_t lo, uint64_t hi) {
+  c->lo.store(lo, std::memory_order_relaxed);
+  c->hi.store(hi, std::memory_order_relaxed);
+  c->gen.store(g, std::memory_order_release);
+}
+inline void bump_maps_gen(uint64_t lo, uint64_t hi) {
+  const uint64_t g = g_maps_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+  // A seqlock of one write: a reader that finds the slot's generation other than g, before or
+  // after it reads the range, takes the change as unknown and reads the whole map again.
+  if (MapsChange* c = claim_maps_change(g)) publish_maps_change(c, g, lo, hi);
+}
+inline void bump_maps_gen() { bump_maps_gen(0, UINT64_MAX); }
 void reset_local();
 void reset_lock_after_fork();
 
