@@ -16,10 +16,15 @@
 
 #include <mutex>
 
+#include "arch/arch.h"
 #include "commpage.h"
 #include "identity.h"
 #include "log.h"
 #include "memobj.h"
+#include "pal/pal.h"
+#if defined(_WIN32)
+#include "pal/windows/win_vm.h"
+#endif
 #include "shm.h"
 
 namespace idroid::vm {
@@ -85,9 +90,7 @@ bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
 struct Guard {
   Guard() {
     while (g_lock.test_and_set(std::memory_order_acquire)) {
-#if defined(__aarch64__)
-      asm volatile("yield" ::: "memory");
-#endif
+      pal::cpu_relax();
     }
   }
   ~Guard() { g_lock.clear(std::memory_order_release); }
@@ -182,17 +185,25 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 
 void reserve_all() {
   if (identity::mac()) g_guest_hi = kGuestHiMac;
-  void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-  if (r != reinterpret_cast<void*>(kGuestLo))
+  if (!pal::reserve_guest_arena(kGuestLo, g_guest_hi))
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
           (unsigned long long)g_guest_hi, strerror(errno));
+  arch::on_guest_range_changed(kGuestLo, g_guest_hi);
   // Keep the commpage nesting area out of the allocator.
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+#if defined(_WIN32)
+  win::vm_for_each_host_hole([](uint64_t lo, uint64_t len) {
+    uint64_t rlo = round_down(lo);
+    uint64_t rhi = round_up(lo + len);
+    if (rhi > rlo) set_range((rlo - kGuestLo) / kPage, (rhi - rlo) / kPage, true);
+  });
+#endif
   memobj::bump_maps_gen();
 }
 
 void reset() {
+  arch::on_global_cache_set_enabled(false);
+  arch::on_code_invalidate_all();
   memobj::reset_local();
   mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
@@ -213,6 +224,7 @@ void reset_keeping(const Range* kept, int nkept) {
   for (int i = 0; i < nkept; ++i) {
     if (kept[i].lo > cur) {
       if (any_used(cur, kept[i].lo)) {
+        arch::on_code_write(cur, kept[i].lo - cur);
         mmap(reinterpret_cast<void*>(cur), kept[i].lo - cur, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
       }
@@ -222,6 +234,7 @@ void reset_keeping(const Range* kept, int nkept) {
   }
   if (cur < g_guest_hi) {
     if (any_used(cur, g_guest_hi)) {
+      arch::on_code_write(cur, g_guest_hi - cur);
       mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     }
@@ -247,7 +260,10 @@ void set_ro_cache_ranges(const Range* ranges, int nranges) {
 }
 
 void note_ro_cache_write(uint64_t addr, uint64_t len) {
-  if (overlaps_ro_cache(addr, len)) g_ro_dirty.store(true, std::memory_order_relaxed);
+  if (overlaps_ro_cache(addr, len)) {
+    g_ro_dirty.store(true, std::memory_order_relaxed);
+    arch::on_global_cache_set_enabled(false);
+  }
 }
 
 bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
@@ -282,6 +298,11 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   uint64_t top = (g_guest_hi - kGuestLo) / kPage;
   if (n == 0 || n > top) return 0;
   if (align < kPage) align = kPage;
+#if defined(_WIN32)
+  // Match Windows 64 KiB MapViewOfFile3 granularity so ANYWHERE shared mappings
+  // (IOSurface, memobj, shared mmap) land on exact 64 KiB boundaries.
+  if (align < 0x10000) align = 0x10000;
+#endif
   if ((align & (align - 1)) != 0 || align >= g_guest_hi) return 0;
   uint64_t step = align / kPage;
   constexpr uint64_t kBasePage = kGuestLo / kPage;
@@ -356,6 +377,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
 
 void release(uint64_t addr, uint64_t len) {
   len = round_up(len);
+  arch::on_code_write(addr, len);
   memobj::on_unmap(addr, len);
   note_ro_cache_write(addr, len);
   ILOG(kVm, "release %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
@@ -437,7 +459,7 @@ bool promote_private_exec_anon(void* at, uint64_t addr, uint64_t len, int target
     munmap(copy, len);
     return false;
   }
-  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  arch::on_code_write(addr, len);
   return true;
 }
 
@@ -460,8 +482,12 @@ int protect(uint64_t a, uint64_t size, int prot) {
                            len <= (4ull << 20) && have_private_reg && (cur_reg.prot & PROT_EXEC);
   memobj::on_protect(addr, len, prot);
   struct BumpOnExit {
-    ~BumpOnExit() { memobj::bump_maps_gen(); }
-  } bump;
+    uint64_t addr, len;
+    ~BumpOnExit() {
+      arch::on_code_write(addr, len);
+      memobj::bump_maps_gen();
+    }
+  } bump{addr, len};
   void* at = reinterpret_cast<void*>(addr);
   if (was_exec_ro) {
     // Keep PROT_EXEC intact while a live private dyld_shared_cache code page is made writable
@@ -511,7 +537,7 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
       return false;
     }
   }
-  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + n));
+  arch::on_code_write(addr, n);
   memobj::bump_maps_gen();
   return true;
 }
@@ -554,6 +580,16 @@ enum class ShareSource { kAlreadyShared, kPrivateAnon, kOther };
 // fresh PTEs are not faulted in yet, so skipping absent PTEs would lose data), or part of the
 // range may be file-backed.
 ShareSource classify_share_source(uint64_t addr, uint64_t len) {
+#if defined(_WIN32)
+  win::VmRegionInfo v{};
+  for (uint64_t cur = addr; cur < addr + len; cur = v.hi) {
+    if (!win::vm_query_region(cur, &v) || v.lo > cur || v.hi <= cur || !(v.prot & PROT_READ))
+      return ShareSource::kOther;
+    if (v.shared && cur == addr && v.hi >= addr + len) return ShareSource::kAlreadyShared;
+    if (v.shared || v.file_backed) return ShareSource::kOther;
+  }
+  return ShareSource::kPrivateAnon;
+#else
   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return ShareSource::kOther;
   const uint64_t end = addr + len;
@@ -614,6 +650,7 @@ ShareSource classify_share_source(uint64_t addr, uint64_t len) {
   close(fd);
   if (already_shared) return ShareSource::kAlreadyShared;
   return (all_private_anon && covered >= end) ? ShareSource::kPrivateAnon : ShareSource::kOther;
+#endif
 }
 
 // Copies only populated (present or swap-backed) host pages of private anonymous [addr, addr+len)
@@ -905,13 +942,14 @@ int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp
 
 void before_fork() {
   while (g_lock.test_and_set(std::memory_order_acquire)) {
-#if defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
-#endif
+    pal::cpu_relax();
   }
+  arch::on_before_fork();
 }
 
-void after_fork() { g_lock.clear(std::memory_order_release); }
+void after_fork() {
+  g_lock.clear(std::memory_order_release);
+}
 
 void reset_reclaim_lock_after_fork() { g_reclaim_lock.clear(); }
 

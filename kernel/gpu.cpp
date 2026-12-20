@@ -12,6 +12,11 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -251,6 +256,131 @@ void note_call(uint32_t selector, int32_t result, uint64_t now_us, uint64_t us) 
        report.submits_us / 1e3, getpid(), report.longest_selector, (unsigned long long)report.failed);
 }
 
+#if defined(_WIN32)
+bool parse_win_host(const std::string& host, sockaddr_in* out) {
+  if (host.empty()) return false;
+  std::string ip = "127.0.0.1";
+  std::string port_str;
+  const size_t colon = host.rfind(':');
+  if (colon != std::string::npos) {
+    if (colon > 0) ip = host.substr(0, colon);
+    port_str = host.substr(colon + 1);
+  } else {
+    port_str = host;
+  }
+  if (ip == "localhost") ip = "127.0.0.1";
+  char* end = nullptr;
+  long port = strtol(port_str.c_str(), &end, 10);
+  if (!end || *end != '\0' || port <= 0 || port > 65535) return false;
+  memset(out, 0, sizeof(*out));
+  out->sin_family = AF_INET;
+  out->sin_port = htons(static_cast<uint16_t>(port));
+  return inet_pton(AF_INET, ip.c_str(), &out->sin_addr) == 1;
+}
+
+bool connect_host(int fd) {
+  sockaddr_in addr{};
+  if (!parse_win_host(g_host, &addr)) {
+    errno = EINVAL;
+    return false;
+  }
+  int one = 1;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  return connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+}
+
+int dial() {
+  int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+  if (fd >= 0 && !connect_host(fd)) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+bool send_all(int fd, const void* buf, size_t len) {
+  const auto* p = static_cast<const uint8_t*>(buf);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n;
+    do n = send(fd, p + off, len - off, MSG_NOSIGNAL);
+    while (n < 0 && errno == EINTR);
+    if (n <= 0) return false;
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool recv_all(int fd, void* buf, size_t len) {
+  auto* p = static_cast<uint8_t*>(buf);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n;
+    do n = recv(fd, p + off, len - off, 0);
+    while (n < 0 && errno == EINTR);
+    if (n <= 0) return false;
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+// Windows TCP loopback framed exchange: WinReqFrame + Request + struct_in,
+// reply WinRepFrame + Reply + struct_out (with optional DuplicateHandle section).
+bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink::Reply& rp,
+              std::vector<uint8_t>& bytes, int* passed = nullptr) {
+  const uint32_t body_len = static_cast<uint32_t>(sizeof(rq) + rq.struct_in_size);
+  gpulink::WinReqFrame req_hdr{body_len, static_cast<uint32_t>(getpid())};
+  const size_t total_send = sizeof(req_hdr) + body_len;
+  uint8_t small_send[sizeof(req_hdr) + sizeof(rq) + 256];
+  uint8_t* send_buf = small_send;
+  if (total_send > sizeof(small_send)) {
+    static thread_local std::vector<uint8_t> tls_send_buf;
+    if (tls_send_buf.size() < total_send) tls_send_buf.resize(total_send);
+    send_buf = tls_send_buf.data();
+  }
+  memcpy(send_buf, &req_hdr, sizeof(req_hdr));
+  memcpy(send_buf + sizeof(req_hdr), &rq, sizeof(rq));
+  if (rq.struct_in_size && struct_in) {
+    memcpy(send_buf + sizeof(req_hdr) + sizeof(rq), struct_in, rq.struct_in_size);
+  }
+  if (!send_all(fd, send_buf, total_send)) return false;
+
+  gpulink::WinRepFrame rep_hdr{};
+  if (!recv_all(fd, &rep_hdr, sizeof(rep_hdr))) return false;
+  int got = -1;
+  if (rep_hdr.dup_handle != 0) {
+    got = idroid_win_wrap_section(
+        reinterpret_cast<void*>(static_cast<uintptr_t>(rep_hdr.dup_handle)), rep_hdr.handle_size);
+  }
+  if (rep_hdr.total_len < sizeof(rp) || rep_hdr.total_len > sizeof(rp) + gpulink::kStructMax) {
+    if (got >= 0) ::close(got);
+    return false;
+  }
+  const bool small_reply = rep_hdr.total_len <= sizeof(rp) + 256;
+  alignas(gpulink::Reply) uint8_t small_buf[sizeof(rp) + 256];
+  uint8_t* recv_buf = small_buf;
+  if (!small_reply) {
+    static thread_local std::vector<uint8_t> tls_large_buf;
+    if (tls_large_buf.size() < rep_hdr.total_len) tls_large_buf.resize(rep_hdr.total_len);
+    recv_buf = tls_large_buf.data();
+  }
+  if (!recv_all(fd, recv_buf, rep_hdr.total_len)) {
+    if (got >= 0) ::close(got);
+    return false;
+  }
+
+  memcpy(&rp, recv_buf, sizeof(rp));
+  const bool ok =
+      sizeof(rp) + rp.struct_out_size == rep_hdr.total_len && rp.scalars_out <= gpulink::kScalars;
+  if (ok) {
+    if (rp.struct_out_size) bytes.assign(recv_buf + sizeof(rp), recv_buf + rep_hdr.total_len);
+    else bytes.clear();
+  }
+  if (ok && passed) *passed = got;
+  else if (got >= 0) ::close(got);
+  return ok;
+}
+#else
 bool connect_host(int fd) {
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
@@ -320,6 +450,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   else if (got >= 0) ::close(got);
   return ok;
 }
+#endif
 
 // A connection of this process's client for one call, the client opened at the first.
 // When require_open is true, returns -2 if the shared client has no open contexts (g_opens == 0).
@@ -398,6 +529,23 @@ struct GonePorts {
 };
 GonePorts* g_gone = nullptr;
 
+#if defined(_WIN32)
+// Shared GPU config in shm so Windows child ikernel.exe processes inherit the device record,
+// device info, filter lists, and GonePorts without an extra TCP kHello roundtrip at spawn.
+struct WinGpuShared {
+  char host[128];
+  Record record;
+  uint32_t info_len;
+  uint8_t info[64 * 1024];
+  int nkept;
+  char kept[kMaxKept][64];
+  int nallowed;
+  char allowed[kMaxKept][64];
+  GonePorts gone;
+};
+WinGpuShared* g_win_shared = nullptr;
+#endif
+
 // A request of no client's, on `fd`: the reply's result, kIOReturnNotReady where the host is
 // gone.
 int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
@@ -438,7 +586,11 @@ int take_plain() {
       return fd;
     }
     // fork 必须看到所有已创建的连接，包括正在连接或等回复的。收发期间不持锁。
+#if defined(_WIN32)
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+#else
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+#endif
     if (fd < 0) return -1;
     // A low fd can serve this call but cannot be cached across spawn's CLOEXEC_DEFAULT.
     if (fd < fileport::kPrivate) {
@@ -596,11 +748,20 @@ bool use_record(const char* host_path) {
 
 bool use_host(const char* socket_path) {
   g_host = socket_path;
+#if defined(_WIN32)
+  sockaddr_in check_addr{};
+  if (g_host.empty() || g_host.size() >= sizeof(WinGpuShared{}.host) || !parse_win_host(g_host, &check_addr)) {
+    logf("ikernel: --gpu %s: expected host:port (e.g. 127.0.0.1:27044)", socket_path);
+    g_host.clear();
+    return false;
+  }
+#else
   if (g_host.empty() || g_host.size() >= sizeof(sockaddr_un{}.sun_path)) {
     logf("ikernel: --gpu %s: not a socket's name", socket_path);
     g_host.clear();
     return false;
   }
+#endif
   int fd = dial();
   if (fd < 0) {
     logf("ikernel: --gpu %s: no host there (errno %d)", socket_path, errno);
@@ -618,9 +779,51 @@ bool use_host(const char* socket_path) {
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
     g_host.clear();
   }
+#if defined(_WIN32)
+  if (ok) {
+    g_win_shared = shm::make<WinGpuShared>();
+    snprintf(g_win_shared->host, sizeof(g_win_shared->host), "%s", g_host.c_str());
+    g_win_shared->record = g_record;
+    if (g_info.size() <= sizeof(g_win_shared->info)) {
+      g_win_shared->info_len = static_cast<uint32_t>(g_info.size());
+      memcpy(g_win_shared->info, g_info.data(), g_info.size());
+    }
+    g_win_shared->nkept = g_nkept;
+    for (int i = 0; i < g_nkept; ++i)
+      snprintf(g_win_shared->kept[i], sizeof(g_win_shared->kept[i]), "%s", g_kept[i]);
+    g_win_shared->nallowed = g_nallowed;
+    for (int i = 0; i < g_nallowed; ++i)
+      snprintf(g_win_shared->allowed[i], sizeof(g_win_shared->allowed[i]), "%s", g_allowed[i]);
+    g_gone = &g_win_shared->gone;
+  }
+#else
   if (ok) g_gone = shm::make<GonePorts>();
+#endif
   return ok;
 }
+
+#if defined(_WIN32)
+uint64_t win_shared_addr() {
+  return reinterpret_cast<uint64_t>(g_win_shared);
+}
+
+void attach_win_child(uint64_t shared_addr) {
+  if (!shared_addr) return;
+  g_win_shared = reinterpret_cast<WinGpuShared*>(static_cast<uintptr_t>(shared_addr));
+  g_host = g_win_shared->host;
+  g_record = g_win_shared->record;
+  g_info.assign(g_win_shared->info, g_win_shared->info + g_win_shared->info_len);
+  g_present = true;
+  g_surface_rows = row_alignment_of(g_info, g_record.device_info_size);
+  g_nkept = g_win_shared->nkept;
+  for (int i = 0; i < g_nkept && i < kMaxKept; ++i)
+    snprintf(g_kept[i], sizeof(g_kept[i]), "%s", g_win_shared->kept[i]);
+  g_nallowed = g_win_shared->nallowed;
+  for (int i = 0; i < g_nallowed && i < kMaxKept; ++i)
+    g_allowed[i] = g_win_shared->allowed[i];
+  g_gone = &g_win_shared->gone;
+}
+#endif
 
 bool present() { return g_present; }
 

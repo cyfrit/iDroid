@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# CMake toolchain for cross-compiling native Windows x86-64 ikernel.exe via Zig.
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+
+set(CMAKE_C_COMPILER   "zig" CACHE STRING "" FORCE)
+set(CMAKE_C_COMPILER_ARG1 "cc" CACHE STRING "" FORCE)
+set(CMAKE_CXX_COMPILER "zig" CACHE STRING "" FORCE)
+set(CMAKE_CXX_COMPILER_ARG1 "c++" CACHE STRING "" FORCE)
+set(CMAKE_ASM_COMPILER "zig" CACHE STRING "" FORCE)
+set(CMAKE_ASM_COMPILER_ARG1 "cc" CACHE STRING "" FORCE)
+
+set(CMAKE_C_FLAGS_INIT   "--target=x86_64-windows-gnu")
+set(CMAKE_CXX_FLAGS_INIT "--target=x86_64-windows-gnu")
+set(CMAKE_ASM_FLAGS_INIT "--target=x86_64-windows-gnu")
+
+set(CMAKE_C_COMPILER_WORKS 1)
+set(CMAKE_CXX_COMPILER_WORKS 1)
+set(CMAKE_ASM_COMPILER_WORKS 1)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)

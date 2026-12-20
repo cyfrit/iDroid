@@ -18,6 +18,7 @@
 
 #include "commpage.h"
 #include "log.h"
+#include "pal/pal.h"
 
 namespace idroid::shm {
 namespace {
@@ -46,6 +47,7 @@ struct Header {
   uint64_t bump;  // offset of the first unused byte
   SizeClass classes[kClasses];
   Block* free_large;
+  void* roots[static_cast<size_t>(Root::kCount)];
 };
 
 Header* g_hdr;
@@ -121,27 +123,10 @@ bool leave_outer_lock() {
   return false;
 }
 
-inline uint64_t ticks() {
-  uint64_t t;
-  asm volatile("mrs %0, cntvct_el0" : "=r"(t));
-  return t;
-}
+inline uint64_t ticks() { return pal::virtual_counter(); }
 inline uint64_t tick_rate() { return commpage::host_frequency(); }
 
-// Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";
-// a zombie (a main thread that ended, a process nobody has reaped yet) holds nothing.
-bool thread_alive(uint32_t tid) {
-  char path[40], buf[256];
-  snprintf(path, sizeof path, "/proc/%u/stat", tid);
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return errno != ENOENT && errno != ESRCH;  // cannot tell: assume it runs
-  ssize_t n = read(fd, buf, sizeof buf - 1);
-  close(fd);
-  if (n <= 0) return false;
-  buf[n] = 0;
-  const char* paren = strrchr(buf, ')');
-  return !(paren && paren[1] == ' ' && (paren[2] == 'Z' || paren[2] == 'X'));
-}
+bool thread_alive(uint32_t tid) { return pal::thread_alive(tid); }
 
 }  // namespace
 
@@ -168,7 +153,7 @@ void Lock::lock() {
       }();
       uint64_t t0 = ticks();
       do {
-        asm volatile("yield");
+        pal::cpu_relax();
         v = s_.load(std::memory_order_relaxed);
       } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
       continue;
@@ -293,15 +278,28 @@ bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* i
 }
 
 void init() {
-  int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-shared", 1 /*MFD_CLOEXEC*/));
-  if (fd < 0 || ftruncate(fd, static_cast<off_t>(kArenaSize)) != 0) fatal("shared arena: memfd");
-  void* p = mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
-  if (p == MAP_FAILED) fatal("shared arena: mmap");
-  close(fd);
+  void* p = pal::shm_map_arena(kArenaSize, true);
+  if (!p) fatal("shared arena: pal::shm_map_arena failed");
   g_base = static_cast<uint8_t*>(p);
   g_hdr = reinterpret_cast<Header*>(g_base);
   new (g_hdr) Header();
+  memset(g_hdr->roots, 0, sizeof(g_hdr->roots));
   g_hdr->bump = (sizeof(Header) + 63) & ~63ull;
+}
+
+void attach_child() {
+  void* p = pal::shm_map_arena(kArenaSize, false);
+  if (!p) fatal("shared arena: attach_child failed");
+  g_base = static_cast<uint8_t*>(p);
+  g_hdr = reinterpret_cast<Header*>(g_base);
+}
+
+void set_root(Root slot, void* ptr) {
+  if (g_hdr) g_hdr->roots[static_cast<size_t>(slot)] = ptr;
+}
+
+void* get_root(Root slot) {
+  return g_hdr ? g_hdr->roots[static_cast<size_t>(slot)] : nullptr;
 }
 
 namespace {
@@ -327,6 +325,7 @@ void* alloc_impl(size_t n, bool zero_fill) {
       if (g_hdr->bump + total > kArenaSize) total = size;
       if (g_hdr->bump + total <= kArenaSize) {
         uint64_t off = g_hdr->bump;
+        if (!pal::shm_ensure_committed(g_base + off, total)) fatal("shared arena commit failed");
         g_hdr->bump += total;
         b = reinterpret_cast<Block*>(g_base + off);
         b->size = size;
@@ -371,6 +370,7 @@ void* alloc_impl(size_t n, bool zero_fill) {
       fresh = true;
       g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
       if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
+      if (!pal::shm_ensure_committed(g_base + g_hdr->bump, size)) fatal("shared arena commit failed");
       b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
       g_hdr->bump += size;
     }

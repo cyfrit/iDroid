@@ -2127,7 +2127,9 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   if (timeout_ptr) {
     int64_t ts[2];
     memcpy(ts, reinterpret_cast<void*>(timeout_ptr), 16);
-    timeout_ns = ts[0] * 1000000000 + ts[1];
+    if (ts[0] < 0) timeout_ns = 0;
+    else if (ts[0] >= 9000000000LL) timeout_ns = 9000000000000000000LL;
+    else timeout_ns = ts[0] * 1000000000LL + ts[1];
   }
   struct timespec deadline;
   if (timeout_ns > 0) {

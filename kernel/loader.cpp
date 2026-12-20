@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "arch/arch.h"
 #include "identity.h"
 #include "isa_compat.h"
 
@@ -28,6 +29,9 @@
 #include "macho.h"
 #include "pacga.h"
 #include "path.h"
+#if defined(_WIN32)
+#include "pal/windows/win_shm.h"
+#endif
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -100,6 +104,32 @@ bool needs_cpu_apps() {
   return identity::phone() && (!gpu::present() || gpu::kept_from_here());
 }
 bool g_cache_overflow = false;
+int g_global_cache_flags = -1;
+
+int current_cache_flags() {
+  return (g_cache_metal ? 1 : 0) | (g_cache_cpu_apps ? 2 : 0);
+}
+
+void init_or_sync_global_cache() {
+  if (!g_cache_ready || g_nro_ranges <= 0 || g_nro_ranges > 64) {
+    arch::on_global_cache_set_enabled(false);
+    return;
+  }
+  uint64_t pairs[64 * 2];
+  for (int i = 0; i < g_nro_ranges; ++i) {
+    pairs[i * 2] = g_ro_ranges[i].lo;
+    pairs[i * 2 + 1] = g_ro_ranges[i].hi;
+  }
+  const int flags = current_cache_flags();
+  const char* win_name = nullptr;
+#if defined(_WIN32)
+  char gjit_name[128];
+  snprintf(gjit_name, sizeof gjit_name, "Local\\idroid_gjit_%s", win::shm_session_id());
+  win_name = gjit_name;
+#endif
+  arch::on_global_cache_init(pairs, static_cast<uint32_t>(g_nro_ranges), flags, win_name);
+  if (g_global_cache_flags < 0) g_global_cache_flags = flags;
+}
 
 template <typename T>
 T rd(const uint8_t* p) {
@@ -430,6 +460,7 @@ uint64_t alloc_trampoline_near(uint64_t lo, uint64_t hi, uint64_t len) {
 //   +0x18..+0x1F: .quad &idroid_fast_svc_entry
 //   +0x20..      : N * 16-byte per-site thunks (mrs x17,tpidr_el0; str x16,[x17,#72]; movz x16,#i; b +0)
 //   +pc_table_off: N * 8-byte return PCs (sites[i] + 4)
+#if defined(__aarch64__)
 bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<uint64_t>& sites) {
   if (sites.empty() || sites.size() > 65535) return false;
   uint64_t pc_table_off = 0x20 + sites.size() * 16;
@@ -589,6 +620,9 @@ void patch_shared_cache_fast_svc() {
   patch_pages_words(word_patches);
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
+#else
+void patch_shared_cache_fast_svc() {}
+#endif  // __aarch64__
 
 
 // The [lo, hi) of the __TEXT of the cache's image `name`, or {0, 0}.
@@ -644,7 +678,7 @@ void reserve_pacga_regions() {
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (mem == MAP_FAILED) continue;
     const size_t used = pacga::emit_routine(static_cast<uint8_t*>(mem), isa_compat::generic_key());
-    __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + used);
+    arch::on_code_write(lo, used);
     if (mprotect(mem, kPacgaRegionBytes, PROT_READ | PROT_EXEC) != 0) {
       munmap(mem, kPacgaRegionBytes);
       continue;
@@ -783,6 +817,7 @@ void map_shared_cache(const char* guest_dir) {
       g_cache_ready = true;
     }
   }
+  init_or_sync_global_cache();
   ILOG(kLoad, "shared cache base %#llx size %#llx dyld %#llx entry %#llx (ro %d ranges, wr %d maps/%d files)",
        (unsigned long long)g_cache.base, (unsigned long long)g_cache.size,
        (unsigned long long)g_cache.dyld_mh, (unsigned long long)g_cache.dyld_entry,
@@ -851,6 +886,9 @@ void reset_and_map_shared_cache(const char* guest_dir) {
       }
       close(fd);
     }
+    arch::on_global_cache_set_enabled(g_cache_ready && g_global_cache_flags >= 0 &&
+                                      current_cache_flags() == g_global_cache_flags &&
+                                      !vm::ro_cache_dirty());
     ILOG(kLoad, "shared cache reused (%d ro ranges kept, %d wr maps from %d files)",
          g_nro_ranges, g_nwr_maps, g_nwr_files);
     return;
@@ -875,7 +913,7 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
     }
   }
   if (hits) {
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    arch::on_code_write(addr, len);
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
   }
 }
@@ -1050,6 +1088,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
               isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
+#if defined(__aarch64__)
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);
@@ -1067,13 +1106,13 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                     *reinterpret_cast<uint32_t*>(sites[k]) = b_insn;
                   }
                 }
-                __builtin___clear_cache(reinterpret_cast<char*>(vmaddr),
-                                        reinterpret_cast<char*>(vmaddr + filesize));
+                arch::on_code_write(vmaddr, filesize);
                 ILOG(kLoad, "fast-svc: patched %zu svc sites in dyld @%#llx", sites.size(),
                      (unsigned long long)dyld_tramp);
                 dyld_tramp = 0;  // consumed
               }
             }
+#endif
           }
           mprotect(r, mapped, prot);
           if (fileoff == 0) mh = vmaddr;

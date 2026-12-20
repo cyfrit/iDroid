@@ -204,8 +204,30 @@ struct Ipc {
 };
 
 Ipc* g;                // shared
-Entry* g_names_all;    // [kMaxTasks][kMaxNames], shared
-uint32_t* g_rev_all;   // [kMaxTasks][kMaxPorts]: port id -> name index of its send/receive entry
+// Stable pages: allocating a new name must not invalidate an Entry held by
+// a nested IPC operation. Only the IPC lock holder can allocate or free a page.
+struct NameTable {
+  static constexpr uint32_t kPageEntries = 256;
+  Entry* pages[kMaxNames / kPageEntries];
+  Entry* find(uint32_t i) const {
+    if (i >= kMaxNames) return nullptr;
+    Entry* page = pages[i / kPageEntries];
+    return page ? page + (i % kPageEntries) : nullptr;
+  }
+  Entry& operator[](uint32_t i) {
+    Entry*& page = pages[i / kPageEntries];
+    if (!page) page = shm::make<Entry>(kPageEntries);
+    return page[i % kPageEntries];
+  }
+  void clear() {
+    for (auto& page : pages) {
+      if (page) shm::free(page);
+      page = nullptr;
+    }
+  }
+};
+NameTable* g_names_all;
+uint32_t* g_rev_all;
 int g_task = -1;       // this process's task
 
 // Collects futex words to wake AFTER g->lock is released so SYS_futex(FUTEX_WAKE) never
@@ -281,7 +303,7 @@ struct IpcHold {
   IpcHold& operator=(const IpcHold&) = delete;
 };
 
-Entry* names(int t) { return g_names_all + static_cast<size_t>(t) * kMaxNames; }
+NameTable& names(int t) { return g_names_all[t]; }
 uint32_t* rev(int t) { return g_rev_all + static_cast<size_t>(t) * kMaxPorts; }
 
 void note_rev_task(Port& p, int t) {
@@ -323,7 +345,8 @@ uint32_t index_of(uint32_t name) { return name >> 8; }
 Entry* entry_in(int t, uint32_t name) {
   if (!name || name == kDead || (name & 0xFF) != 3) return nullptr;
   uint32_t i = index_of(name);
-  return i < kMaxNames && names(t)[i].used ? &names(t)[i] : nullptr;
+  Entry* e = names(t).find(i);
+  return e && e->used ? e : nullptr;
 }
 Entry* entry(uint32_t name) { return entry_in(g_task, name); }
 
@@ -333,6 +356,30 @@ void free_port(uint32_t id) {
   p.used = false;
   g->port_free_q[g->port_free_tail] = id;
   g->port_free_tail = (g->port_free_tail + 1) & (kMaxPorts - 1);
+}
+
+// Prevent a burst of ordinary receive rights from consuming the final
+// slots required for task/thread teardown and kernel notifications.
+bool receive_slot_available() {
+  const uint32_t available = kMaxPorts - g->port_hi +
+      ((g->port_free_tail - g->port_free_head) & (kMaxPorts - 1));
+  constexpr uint32_t reserve = kMaxTasks;
+  if (available > reserve * 8) return true;
+  static uint32_t last_available = kMaxPorts;
+  if (available + reserve < last_available || available > last_available + reserve) {
+    last_available = available;
+    uint32_t counts[kMaxTasks] = {};
+    int top = 0;
+    for (uint32_t i = 1; i < g->port_hi; ++i) {
+      const Port& p = g->ports[i];
+      if (!p.used || p.recv_task < 0 || p.recv_task >= kMaxTasks) continue;
+      ++counts[p.recv_task];
+      if (counts[p.recv_task] > counts[top]) top = p.recv_task;
+    }
+    logf("ipc low ports free=%u top pid=%d receives=%u caller=%d",
+         available, g->tasks[top].pid, counts[top], g->tasks[g_task].pid);
+  }
+  return available > reserve;
 }
 
 uint32_t alloc_port(Kind kind) {
@@ -385,10 +432,11 @@ uint32_t port_for_key(uint64_t key) {
 }
 
 uint32_t alloc_name_in(int t, uint32_t want = 0) {
-  Entry* tbl = names(t);
+  NameTable& tbl = names(t);
   Task& tk = g->tasks[t];
   if (want) {
     uint32_t idx = index_of(want);
+    if (idx >= kMaxNames) return 0;
     tbl[idx] = {};
     tbl[idx].used = true;
     if (idx + 1 > tk.name_hi) tk.name_hi = idx + 1;
@@ -1668,11 +1716,6 @@ int new_task(int32_t pid) {
   for (int t = 0; t < kMaxTasks; ++t) {
     Task& tk = g->tasks[t];
     if (tk.used) continue;
-    // Fresh slots come zero-initialized from memfd; reused slots were cleared by
-    // task_destroy(), so only reclaim memfd pages if the prior task grew very large.
-    if (tk.ever_used && tk.name_hi > 4096) {
-      shm::zero(names(t), sizeof(Entry) * tk.name_hi);
-    }
     memset(static_cast<void*>(&tk), 0, sizeof tk);
     tk.used = true;
     tk.ever_used = true;
@@ -1708,9 +1751,18 @@ int new_task(int32_t pid) {
 // ---- public -------------------------------------------------------------------------------
 
 void init(int32_t pid) {
+  if (auto* existing = static_cast<Ipc*>(shm::get_root(shm::Root::kIpc))) {
+    g = existing;
+    g_names_all = static_cast<NameTable*>(shm::get_root(shm::Root::kIpcNames));
+    g_rev_all = static_cast<uint32_t*>(shm::get_root(shm::Root::kIpcRev));
+    return;
+  }
   g = shm::make<Ipc>();
-  g_names_all = shm::make<Entry>(static_cast<size_t>(kMaxTasks) * kMaxNames);
+  g_names_all = shm::make<NameTable>(kMaxTasks);
   g_rev_all = shm::make<uint32_t>(static_cast<size_t>(kMaxTasks) * kMaxPorts);
+  shm::set_root(shm::Root::kIpc, g);
+  shm::set_root(shm::Root::kIpcNames, g_names_all);
+  shm::set_root(shm::Root::kIpcRev, g_rev_all);
   g->port_hi = 1;
   g->port_free_head = 0;
   g->port_free_tail = 0;
@@ -1781,7 +1833,7 @@ void task_destroy(int t, int32_t pid) {
   if (t < 0 || t >= kMaxTasks) return;
   Task& tk = g->tasks[t];
   if (!tk.used || tk.pid != pid) return;
-  Entry* tbl = names(t);
+  NameTable& tbl = names(t);
   uint32_t hi = tk.name_hi;
   if (hi > kMaxNames) hi = kMaxNames;
   for (uint32_t i = 0x10; i < hi; ++i) {
@@ -1834,6 +1886,7 @@ void task_destroy(int t, int32_t pid) {
   kill_port(tk.task_port);
   kill_port(tk.task_name_port);
   tk.used = false;
+  tbl.clear();
   memobj::task_gone(t);
 }
 
@@ -1873,10 +1926,10 @@ bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse) {
   IpcHold h;
   if (t < 0 || t >= kMaxTasks || !g->tasks[t].used) return false;
   const Task& tk = g->tasks[t];
-  const Entry* names = g_names_all + static_cast<size_t>(t) * kMaxNames;
+  const auto& table = names(t);
   uint32_t count = 0;
   for (uint32_t i = 1; i < tk.name_hi && i < kMaxNames; ++i)
-    if (names[i].used) ++count;
+    if (const auto* e = table.find(i); e && e->used) ++count;
   table_size = tk.name_hi > 64 ? tk.name_hi : 64;
   inuse = count;
   return true;
@@ -2339,6 +2392,7 @@ uint64_t eventlink_signal(uint32_t name) {
 
 uint32_t port_allocate(uint32_t right) {
   IpcHold h;
+  if ((right == 1 || right == 3) && !receive_slot_available()) return 0;
   if (right == 1) {
     uint32_t id = alloc_port(Kind::kNormal);
     return insert(id, R_RECEIVE);
@@ -2366,6 +2420,7 @@ uint32_t port_construct(uint64_t options_ptr, uint64_t context) {
   uint32_t flags = 0;
   if (options_ptr) memcpy(&flags, reinterpret_cast<void*>(options_ptr), 4);
   IpcHold h;
+  if (!receive_slot_available()) return 0;
   uint32_t id = alloc_port(Kind::kNormal);
   uint32_t n = insert(id, R_RECEIVE);
   Entry* e = entry(n);

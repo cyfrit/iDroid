@@ -296,7 +296,12 @@ done:
 }  // namespace
 
 void init() {
+  if (auto* p = static_cast<Shared*>(shm::get_root(shm::Root::kTorch))) {
+    g_shared = p;
+    return;
+  }
   g_shared = new (shm::alloc(sizeof(Shared))) Shared();
+  shm::set_root(shm::Root::kTorch, g_shared);
 }
 
 bool valid_status(const Status& s) {
@@ -522,7 +527,8 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
     id = g_shared->next_controller_id++;
   }
   Device* d = new (std::nothrow) Device{id, worker_fd, wake, accmode, initial_gen, false,
-                                        have_stat ? gst.st_dev : 0, have_stat ? gst.st_ino : 0,
+                                        static_cast<dev_t>(have_stat ? gst.st_dev : 0),
+                                        static_cast<ino_t>(have_stat ? gst.st_ino : 0),
                                         have_stat};
   if (!d) {
     if (wake >= 0) close(wake);

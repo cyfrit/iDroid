@@ -883,7 +883,12 @@ Sys handle_set_a80211(const A80211Req& req) {
 }  // namespace
 
 void init() {
+  if (auto* p = static_cast<Shared*>(shm::get_root(shm::Root::kWifi))) {
+    g_shared = p;
+    return;
+  }
   g_shared = new (shm::alloc(sizeof(Shared))) Shared();
+  shm::set_root(shm::Root::kWifi, g_shared);
 }
 
 void enable() {

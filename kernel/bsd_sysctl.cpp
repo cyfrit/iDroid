@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "arch/arch.h"
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "darwin.h"
@@ -55,8 +56,7 @@ struct Entry {
 };
 
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
-int hwcap(unsigned long bit) { return (getauxval(AT_HWCAP) & bit) != 0 ? 1 : 0; }
-int hwcap2(unsigned long bit) { return (getauxval(AT_HWCAP2) & bit) != 0 ? 1 : 0; }
+int feat(arch::Feature f) { return arch::has_feature(f) ? 1 : 0; }
 int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
@@ -176,36 +176,36 @@ const Entry kEntries[] = {
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
-    {"hw.optional.armv8_crc32", {0}, [] { return i32(hwcap(HWCAP_CRC32)); }},
-    {"hw.optional.armv8_1_atomics", {0}, [] { return i32(hwcap(HWCAP_ATOMICS)); }},
-    {"hw.optional.armv8_2_fhm", {0}, [] { return i32(hwcap(HWCAP_ASIMDFHM)); }},
-    {"hw.optional.armv8_2_sha3", {0}, [] { return i32(hwcap(HWCAP_SHA3)); }},
-    {"hw.optional.armv8_2_sha512", {0}, [] { return i32(hwcap(HWCAP_SHA512)); }},
-    {"hw.optional.armv8_3_compnum", {0}, [] { return i32(hwcap(HWCAP_FCMA)); }},
-    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(hwcap(HWCAP_ATOMICS)); }},
-    {"hw.optional.arm.FEAT_LSE2", {0}, [] { return i32(hwcap(HWCAP_USCAT)); }},
-    {"hw.optional.arm.FEAT_FP16", {0}, [] { return i32(hwcap(HWCAP_FPHP)); }},
-    {"hw.optional.arm.FEAT_FHM", {0}, [] { return i32(hwcap(HWCAP_ASIMDFHM)); }},
-    {"hw.optional.arm.FEAT_DotProd", {0}, [] { return i32(hwcap(HWCAP_ASIMDDP)); }},
-    {"hw.optional.arm.FEAT_FCMA", {0}, [] { return i32(hwcap(HWCAP_FCMA)); }},
-    {"hw.optional.arm.FEAT_JSCVT", {0}, [] { return i32(hwcap(HWCAP_JSCVT)); }},
-    {"hw.optional.arm.FEAT_LRCPC", {0}, [] { return i32(hwcap(HWCAP_LRCPC)); }},
-    {"hw.optional.arm.FEAT_LRCPC2", {0}, [] { return i32(hwcap(HWCAP_ILRCPC)); }},
-    {"hw.optional.arm.FEAT_SHA3", {0}, [] { return i32(hwcap(HWCAP_SHA3)); }},
-    {"hw.optional.arm.FEAT_SHA512", {0}, [] { return i32(hwcap(HWCAP_SHA512)); }},
-    {"hw.optional.arm.FEAT_FlagM", {0}, [] { return i32(hwcap(HWCAP_FLAGM)); }},
-    {"hw.optional.arm.FEAT_FlagM2", {0}, [] { return i32(hwcap2(HWCAP2_FLAGM2)); }},
-    {"hw.optional.arm.FEAT_FRINTTS", {0}, [] { return i32(hwcap2(HWCAP2_FRINT)); }},
-    {"hw.optional.arm.FEAT_I8MM", {0}, [] { return i32(hwcap2(HWCAP2_I8MM)); }},
-    {"hw.optional.arm.FEAT_BF16", {0}, [] { return i32(hwcap2(HWCAP2_BF16)); }},
-    {"hw.optional.arm.FEAT_DIT", {0}, [] { return i32(hwcap(HWCAP_DIT)); }},
-    {"hw.optional.arm.FEAT_DPB", {0}, [] { return i32(hwcap(HWCAP_DCPOP)); }},
-    {"hw.optional.arm.FEAT_DPB2", {0}, [] { return i32(hwcap2(HWCAP2_DCPODP)); }},
-    {"hw.optional.arm.FEAT_SB", {0}, [] { return i32(hwcap(HWCAP_SB)); }},
-    {"hw.optional.arm.FEAT_BTI", {0}, [] { return i32(hwcap2(HWCAP2_BTI)); }},
+    {"hw.optional.armv8_crc32", {0}, [] { return i32(feat(arch::Feature::Crc32)); }},
+    {"hw.optional.armv8_1_atomics", {0}, [] { return i32(feat(arch::Feature::Atomics)); }},
+    {"hw.optional.armv8_2_fhm", {0}, [] { return i32(feat(arch::Feature::Fhm)); }},
+    {"hw.optional.armv8_2_sha3", {0}, [] { return i32(feat(arch::Feature::Sha3)); }},
+    {"hw.optional.armv8_2_sha512", {0}, [] { return i32(feat(arch::Feature::Sha512)); }},
+    {"hw.optional.armv8_3_compnum", {0}, [] { return i32(feat(arch::Feature::Fcma)); }},
+    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(feat(arch::Feature::Atomics)); }},
+    {"hw.optional.arm.FEAT_LSE2", {0}, [] { return i32(feat(arch::Feature::Lse2)); }},
+    {"hw.optional.arm.FEAT_FP16", {0}, [] { return i32(feat(arch::Feature::Fp16)); }},
+    {"hw.optional.arm.FEAT_FHM", {0}, [] { return i32(feat(arch::Feature::Fhm)); }},
+    {"hw.optional.arm.FEAT_DotProd", {0}, [] { return i32(feat(arch::Feature::DotProd)); }},
+    {"hw.optional.arm.FEAT_FCMA", {0}, [] { return i32(feat(arch::Feature::Fcma)); }},
+    {"hw.optional.arm.FEAT_JSCVT", {0}, [] { return i32(feat(arch::Feature::Jscvt)); }},
+    {"hw.optional.arm.FEAT_LRCPC", {0}, [] { return i32(feat(arch::Feature::Lrcpc)); }},
+    {"hw.optional.arm.FEAT_LRCPC2", {0}, [] { return i32(feat(arch::Feature::Ilrcpc)); }},
+    {"hw.optional.arm.FEAT_SHA3", {0}, [] { return i32(feat(arch::Feature::Sha3)); }},
+    {"hw.optional.arm.FEAT_SHA512", {0}, [] { return i32(feat(arch::Feature::Sha512)); }},
+    {"hw.optional.arm.FEAT_FlagM", {0}, [] { return i32(feat(arch::Feature::FlagM)); }},
+    {"hw.optional.arm.FEAT_FlagM2", {0}, [] { return i32(feat(arch::Feature::FlagM2)); }},
+    {"hw.optional.arm.FEAT_FRINTTS", {0}, [] { return i32(feat(arch::Feature::Frint)); }},
+    {"hw.optional.arm.FEAT_I8MM", {0}, [] { return i32(feat(arch::Feature::I8mm)); }},
+    {"hw.optional.arm.FEAT_BF16", {0}, [] { return i32(feat(arch::Feature::Bf16)); }},
+    {"hw.optional.arm.FEAT_DIT", {0}, [] { return i32(feat(arch::Feature::Dit)); }},
+    {"hw.optional.arm.FEAT_DPB", {0}, [] { return i32(feat(arch::Feature::Dpb)); }},
+    {"hw.optional.arm.FEAT_DPB2", {0}, [] { return i32(feat(arch::Feature::Dpb2)); }},
+    {"hw.optional.arm.FEAT_SB", {0}, [] { return i32(feat(arch::Feature::Sb)); }},
+    {"hw.optional.arm.FEAT_BTI", {0}, [] { return i32(feat(arch::Feature::Bti)); }},
     {"hw.optional.arm.FEAT_SME", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
-    {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(hwcap(HWCAP_PACA)); }},
+    {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(feat(arch::Feature::PAuth)); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
     {"vm.memory_pressure", {0}, [] { return i32(proc::memorystatus_level() < 25 ? 1 : 0); }},
     {"kern.memorystatus_vm_pressure_level", {0}, [] {

@@ -13,6 +13,12 @@
 #include <cstring>
 #include <string>
 
+#include "arch/arch.h"
+#include "pal/pal.h"
+#if defined(_WIN32)
+#include "pal/windows/win_proc.h"
+#include "pal/windows/win_shm.h"
+#endif
 #include "avc.h"
 #include "battery.h"
 #include "cpu_topo.h"
@@ -84,6 +90,61 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  pal::init_host();
+#if defined(_WIN32)
+  if (argc >= 4 && strcmp(argv[1], "--win-child") == 0) {
+    win::shm_set_session_id(argv[2]);
+    shm::attach_child();
+    uint64_t baddr = strtoull(argv[3], nullptr, 16);
+    auto* bundle = reinterpret_cast<win::WinSpawnBundle*>(static_cast<uintptr_t>(baddr));
+    while (bundle->ready.load(std::memory_order_acquire) == 0) pal::cpu_relax();
+    commpage::inherit_boot_ticks(bundle->boot_ticks);
+    win::win_restore_child_fds(bundle);
+    g_log_mask = bundle->log_mask;
+    snprintf(g_log_only, sizeof g_log_only, "%s", bundle->log_only);
+    hostlink::g_port = bundle->panel_port;
+    hostlink::g_refresh_hz = bundle->refresh_hz;
+    if (bundle->panel_width && bundle->panel_height) {
+      iokit::g_panel_width = bundle->panel_width;
+      iokit::g_panel_height = bundle->panel_height;
+      if (bundle->panel_ppi) iokit::g_panel_ppi = bundle->panel_ppi;
+    }
+    darwin::g_macos_ssv = bundle->macos_ssv;
+    log_init();
+    path::set_root(bundle->root_path);
+    {
+      std::string d(path::root());
+      size_t slash = d.find_last_of("/\\");
+      if (slash != std::string::npos) d.resize(slash);
+      hostlink::g_volume_socket = strdup((d + "/volume.sock").c_str());
+    }
+    cpu_topo::init();
+    trap::init_status_lock();
+    trap::init_ino_cache();
+    iokit::init_panel_power();
+    battery::init();
+    sensors::init();
+    wifi::init();
+    iokit::init();
+    torch::init();
+    ipc::init(bundle->guest_pid);
+    proc::init_first(bundle->guest_pid);
+    fileport::init();
+    memobj::init();
+    iosurface::init();
+    iokit::init_input();
+    if (bundle->gpu_shared_addr) gpu::attach_win_child(bundle->gpu_shared_addr);
+    vm::reserve_all();
+    arch::init_cpu_backend();
+    {
+      char gjit_name[128];
+      snprintf(gjit_name, sizeof gjit_name, "Local\\idroid_gjit_%s", win::shm_session_id());
+      arch::on_global_cache_attach(gjit_name);
+    }
+    install_signal_handlers();
+    proc::win_child_enter(bundle);
+  }
+#endif
   {
     struct sigaction sa{};
     sa.sa_sigaction = host_rejects_syscall;
@@ -213,8 +274,8 @@ int main(int argc, char** argv) {
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.
-    std::string d(root);
-    size_t slash = d.find_last_of('/');
+    std::string d(path::root());
+    size_t slash = d.find_last_of("/\\");
     if (slash != std::string::npos) d.resize(slash);
     hostlink::g_volume_socket = strdup((d + "/volume.sock").c_str());
   }
@@ -228,9 +289,9 @@ int main(int argc, char** argv) {
     char mode[48];
     snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
              identity::display_scale());
-    std::string d(root);
-    while (d.size() > 1 && d.back() == '/') d.pop_back();
-    size_t slash = d.find_last_of('/');
+    std::string d(path::root());
+    while (d.size() > 1 && (d.back() == '/' || d.back() == '\\')) d.pop_back();
+    size_t slash = d.find_last_of("/\\");
     if (slash != std::string::npos) d.resize(slash ? slash : 1);
     else d = ".";
     const std::string marker = (d == "/" ? "" : d) + "/display-mode";
@@ -278,6 +339,9 @@ int main(int argc, char** argv) {
     battery::enable();
     if (!battery::wait_for_report()) logf("ikernel: battery link: no initial reading");
   }
+#if defined(_WIN32)
+  battery::refresh_windows_power();
+#endif
   if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
     logf("ikernel: wifi link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests
@@ -296,6 +360,7 @@ int main(int argc, char** argv) {
   // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
   if (first_pid == 1) gpu::write_corevideo_alignment();
   vm::reserve_all();
+  arch::init_cpu_backend();
   install_signal_handlers();
   install_seccomp();
   char* gargv[64];

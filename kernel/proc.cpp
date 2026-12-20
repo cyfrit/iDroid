@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "proc.h"
+#include <vector>
 
+#include "arch/arch.h"
 #include "battery.h"
 #include "bsd_aio.h"
 #include "fileport.h"
@@ -42,6 +44,10 @@
 #include "signals.h"
 #include "threads.h"
 #include "vm.h"
+#if defined(_WIN32)
+#include "pal/windows/win_proc.h"
+#include "pal/windows/win_vm.h"
+#endif
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -73,6 +79,7 @@ pid_t fork_guest() {
   pid_t child = ::fork();
   const int saved_errno = errno;
   probes_after_fork();
+  arch::on_after_fork(child == 0);
   vm::after_fork();
   if (child == 0) {
     shm::reset_after_fork();
@@ -332,7 +339,12 @@ void* shared_slot(const char* name, size_t size) {
 }
 
 void init_first(int32_t pid) {
+  if (auto* existing = static_cast<Table*>(shm::get_root(shm::Root::kProc))) {
+    g = existing;
+    return;
+  }
   g = shm::make<Table>();
+  shm::set_root(shm::Root::kProc, g);
   g->next_pid = pid + 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
@@ -690,6 +702,10 @@ void shed_under_pressure() {
   int64_t last = last_ns.load();
   if (now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
+#if defined(_WIN32)
+  // PID 1 already runs this check on the host clock.
+  battery::refresh_windows_power();
+#endif
 
   long total_kb = 0, avail_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
   int seen = 0;
@@ -735,7 +751,8 @@ void shed_under_pressure() {
     int tier;
     char path[256];
   };
-  static thread_local Victim victims[kMaxProcs];
+  // Only the reaper needs this storage, and only during memory pressure.
+  std::vector<Victim> victims(kMaxProcs);
   int n = 0;
   {
     shm::Hold h(g->lock);
@@ -818,7 +835,7 @@ void shed_under_pressure() {
 // process has children that run.
 bool poll_children() {
   struct Child { int slot; pid_t host; int32_t pid; };
-  static thread_local Child kids[kMaxProcs];
+  Child kids[kMaxProcs];
   int n = 0;
   {
     shm::Hold h(g->lock);
@@ -1100,7 +1117,81 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     free(envp);
     return result;
   };
+#if defined(_WIN32)
+  pid_t host = 0;
+  if (!setexec) {
+    auto* bundle = static_cast<win::WinSpawnBundle*>(shm::alloc(sizeof(win::WinSpawnBundle)));
+    bundle->magic = 0x5753504Eu;
+    bundle->proc_slot = pslot;
+    bundle->guest_pid = pid;
+    bundle->task_id = slot;
+    snprintf(bundle->root_path, sizeof(bundle->root_path), "%s", path::root());
+    snprintf(bundle->cwd, sizeof(bundle->cwd), "%s", g->procs[pslot].cwd);
+    snprintf(bundle->program, sizeof(bundle->program), "%s", spawn_path);
+    bundle->log_mask = g_log_full_mask();
+    snprintf(bundle->log_only, sizeof(bundle->log_only), "%s", g_log_only);
+    bundle->panel_port = hostlink::g_port;
+    bundle->refresh_hz = hostlink::g_refresh_hz;
+    bundle->boot_ticks = commpage::boot_ticks();
+    bundle->panel_width = iokit::g_panel_width;
+    bundle->panel_height = iokit::g_panel_height;
+    bundle->panel_ppi = iokit::g_panel_ppi;
+    bundle->macos_ssv = darwin::g_macos_ssv;
+    bundle->gpu_shared_addr = gpu::win_shared_addr();
+    bundle->spawn_flags = flags;
+    bundle->sigdefault = sigdefault;
+    bundle->sigmask = sigmask;
+    bundle->want_setpgroup = want_setpgroup;
+    bundle->spawn_pgroup = spawn_pgroup;
+    if (fa) {
+      int fcount = 0;
+      memcpy(&fcount, reinterpret_cast<uint8_t*>(fa) + 4, 4);
+      int out_a = 0;
+      for (int i = 0; i < fcount && out_a < 64; ++i) {
+        const uint8_t* act = reinterpret_cast<const uint8_t*>(fa) + 8 + i * 1040;
+        win::WinSpawnAction& dst = bundle->actions[out_a++];
+        memset(&dst, 0, sizeof(dst));
+        memcpy(&dst.type, act, 4);
+        memcpy(&dst.fd, act + 4, 4);
+        if (dst.type == 0) {
+          memcpy(&dst.oflag, act + 8, 4);
+          memcpy(&dst.mode, act + 12, 2);
+          snprintf(dst.path, sizeof(dst.path), "%s", reinterpret_cast<const char*>(act + 14));
+        } else if (dst.type == 2) {
+          memcpy(&dst.newfd, act + 8, 4);
+        } else if (dst.type == 5) {
+          snprintf(dst.path, sizeof(dst.path), "%s", reinterpret_cast<const char*>(act + 8));
+        }
+      }
+      bundle->n_actions = out_a;
+    }
+
+    size_t aoff = 0;
+    int ac = 0;
+    for (char** s = argv; *s; ++s) {
+      size_t n = strlen(*s) + 1;
+      if (aoff + n >= sizeof(bundle->arg_blob)) break;
+      memcpy(bundle->arg_blob + aoff, *s, n);
+      aoff += n;
+      ++ac;
+    }
+    bundle->argc = ac;
+
+    size_t eoff = 0;
+    int ec = 0;
+    for (char** s = envp; *s; ++s) {
+      size_t n = strlen(*s) + 1;
+      if (eoff + n >= sizeof(bundle->env_blob)) break;
+      memcpy(bundle->env_blob + eoff, *s, n);
+      eoff += n;
+      ++ec;
+    }
+    bundle->envc = ec;
+    host = win::win_spawn_child_process(bundle);
+  }
+#else
   pid_t host = setexec ? 0 : fork_guest();
+#endif
   if (host < 0) {
     int e = errno;
     discard_child(pslot, slot, pid, 0);
@@ -1236,10 +1327,69 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   exec_image(gpath, argv, envp);
 }
 
+#if defined(_WIN32)
+struct WinVforkState {
+  bool active = false;
+  int parent_self = 0;
+  int parent_task = 0;
+  uint32_t saved_thread_port = 0;
+  uint32_t saved_reply_port = 0;
+  int child_pslot = -1;
+  int32_t child_pid = 0;
+  int child_task = -1;
+  IdroidCpuRegs saved_regs{};
+  uint64_t saved_pstate = 0;
+  char saved_cwd[512] = {};
+  struct StackPage {
+    uint64_t addr;
+    uint8_t data[4096];
+  };
+  StackPage stack_pages[16];
+  int n_stack_pages = 0;
+};
+static thread_local WinVforkState t_vfork;
+
+static void win_vfork_restore_parent(trap::Ctx& c) {
+  win::vm_vfork_cow_restore();
+  g_self = t_vfork.parent_self;
+  ipc::become_task(t_vfork.parent_task);
+  if (ThreadHost* th = current_thread()) {
+    th->thread_port = t_vfork.saved_thread_port;
+    th->reply_port = t_vfork.saved_reply_port;
+  }
+  if (t_vfork.saved_cwd[0]) path::chdir(t_vfork.saved_cwd, false);
+  *c.uc->regs() = t_vfork.saved_regs;
+  c.uc->pstate_shadow = t_vfork.saved_pstate;
+  t_vfork.active = false;
+  t_vfork.n_stack_pages = 0;
+}
+
+bool win_vfork_try_exit(trap::Ctx& c, int exit_code, trap::Sys* out) {
+  if (!t_vfork.active) return false;
+  int32_t cpid = t_vfork.child_pid;
+  int cpslot = t_vfork.child_pslot;
+  uint32_t fake_hpid = 0x40000000u | static_cast<uint32_t>(cpid);
+  {
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[cpslot];
+    if (p.used && p.pid == cpid) {
+      p.host_pid = static_cast<int32_t>(fake_hpid);
+      p.exited = true;
+      p.status = (exit_code & 0xFF) << 8;
+    }
+  }
+  win::win_register_exited_child(fake_hpid, (exit_code & 0xFF) << 8);
+  win_vfork_restore_parent(c);
+  if (out) *out = trap::Sys::ok(static_cast<uint64_t>(cpid), 0);
+  return true;
+}
+#endif
+
 // fork(): the child is a copy of this process (the host's fork) with only the calling
 // thread, as a new task with an empty port space that inherits the special ports.
 // Returns the child's pid and 0 to the parent, and (anything, 1) to the child.
-trap::Sys fork() {
+trap::Sys fork(trap::Ctx& c) {
+  (void)c;
   if (!may_fork()) return trap::Sys::fail(d::EPERM_);
   if (guest_sigchld_autoreap()) reap_auto_reaped_children();
   int32_t pid;
@@ -1278,6 +1428,36 @@ trap::Sys fork() {
     self().forks++;
     shm::wake_all(&g->events);
   }
+#if defined(_WIN32)
+  if (t_vfork.active) {
+    discard_child(pslot, slot, pid, 0);
+    return trap::Sys::fail(d::EAGAIN_);
+  }
+  // Emulate vfork-style fork()+execve() / fork()+_exit() natively in the CPU emulator:
+  // snapshot the parent's guest registers & stack window, run the child until execve()
+  // (which launches a real Windows --win-child process) or _exit(), then resume the parent.
+  t_vfork.active = true;
+  t_vfork.parent_self = g_self;
+  t_vfork.parent_task = ipc::current_task();
+  t_vfork.child_pslot = pslot;
+  t_vfork.child_pid = pid;
+  t_vfork.child_task = slot;
+  t_vfork.saved_regs = *c.uc->regs();
+  t_vfork.saved_pstate = c.uc->pstate_shadow;
+  const char* pcwd = path::cwd();
+  snprintf(t_vfork.saved_cwd, sizeof(t_vfork.saved_cwd), "%s", (pcwd && pcwd[0]) ? pcwd : "/");
+  t_vfork.n_stack_pages = 0;
+  win::vm_vfork_cow_begin();
+  g_self = pslot;
+  ipc::become_task(slot);
+  if (ThreadHost* th = current_thread()) {
+    t_vfork.saved_thread_port = th->thread_port;
+    t_vfork.saved_reply_port = th->reply_port;
+    th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+    th->reply_port = 0;
+  }
+  return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
+#else
   pid_t host = fork_guest();
   if (host < 0) {
     int e = errno;
@@ -1316,6 +1496,7 @@ trap::Sys fork() {
   }
   trap::necp_reset(trap::NecpReset::Fork);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
+#endif
 }
 
 // execve(path, argv, envp)
@@ -1328,6 +1509,81 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* added[18];
   const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
+#if defined(_WIN32)
+  if (t_vfork.active) {
+    // Launch the real Windows child process for the execve'd program, then restore & resume parent!
+    int cpslot = t_vfork.child_pslot;
+    int32_t cpid = t_vfork.child_pid;
+    int ctask = t_vfork.child_task;
+    auto* bundle = static_cast<win::WinSpawnBundle*>(shm::alloc(sizeof(win::WinSpawnBundle)));
+    memset(bundle, 0, sizeof(*bundle));
+    bundle->magic = 0x5753504Eu;
+    bundle->proc_slot = cpslot;
+    bundle->guest_pid = cpid;
+    bundle->task_id = ctask;
+    snprintf(bundle->root_path, sizeof(bundle->root_path), "%s", path::root());
+    const char* ccwd = path::cwd();
+    snprintf(bundle->cwd, sizeof(bundle->cwd), "%s", (ccwd && ccwd[0]) ? ccwd : "/");
+    snprintf(bundle->program, sizeof(bundle->program), "%s", canonical);
+    bundle->log_mask = g_log_full_mask();
+    snprintf(bundle->log_only, sizeof(bundle->log_only), "%s", g_log_only);
+    bundle->panel_port = hostlink::g_port;
+    bundle->refresh_hz = hostlink::g_refresh_hz;
+    bundle->boot_ticks = commpage::boot_ticks();
+    bundle->panel_width = iokit::g_panel_width;
+    bundle->panel_height = iokit::g_panel_height;
+    bundle->panel_ppi = iokit::g_panel_ppi;
+    bundle->macos_ssv = darwin::g_macos_ssv;
+
+    size_t aoff = 0;
+    int ac = 0;
+    for (char** s = argv; *s; ++s) {
+      size_t n = strlen(*s) + 1;
+      if (aoff + n >= sizeof(bundle->arg_blob)) break;
+      memcpy(bundle->arg_blob + aoff, *s, n);
+      aoff += n;
+      ++ac;
+    }
+    bundle->argc = ac;
+    size_t eoff = 0;
+    int ec = 0;
+    for (char** s = envp; *s; ++s) {
+      size_t n = strlen(*s) + 1;
+      if (eoff + n >= sizeof(bundle->env_blob)) break;
+      memcpy(bundle->env_blob + eoff, *s, n);
+      eoff += n;
+      ++ec;
+    }
+    bundle->envc = ec;
+    for (char** s = argv; *s; ++s) free(*s);
+    for (char** s = envp; *s; ++s) free(*s);
+    free(argv);
+    free(envp);
+
+    {
+      shm::Hold h(g->lock);
+      snprintf(g->procs[cpslot].path, sizeof(g->procs[cpslot].path), "%s", canonical);
+      set_comm(g->procs[cpslot], canonical);
+    }
+    pid_t host = win::win_spawn_child_process(bundle);
+    if (host < 0) {
+      int e = errno;
+      shm::free(bundle);
+      return trap::Sys::fail(d::err(e));
+    }
+    {
+      shm::Hold h(g->lock);
+      if (g->procs[cpslot].used && g->procs[cpslot].pid == cpid) {
+        g->procs[cpslot].host_pid = static_cast<int32_t>(host);
+        kevent::watch_processes();
+      }
+    }
+    win_vfork_restore_parent(c);
+    ILOG(kTrap, "  vfork+execve %s -> pid %d (host %lld, task %d)", canonical, cpid, (long long)host,
+         ctask);
+    return trap::Sys::ok(static_cast<uint64_t>(cpid), 0);
+  }
+#endif
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
   threads::kill_others();
@@ -2086,5 +2342,82 @@ int task_suspend_resume(int task, bool suspend) {
   trap::Sys r = suspend_resume(pid, suspend);
   return r.err ? 4 : 0;
 }
+
+#if defined(_WIN32)
+[[noreturn]] void win_child_enter(void* raw_bundle) {
+  auto* b = static_cast<win::WinSpawnBundle*>(raw_bundle);
+  if (!b || b->magic != 0x5753504Eu) fatal("win_child_enter: bad spawn bundle");
+  g_self = b->proc_slot;
+  {
+    shm::Hold h(g->lock);
+    g->procs[g_self].host_pid = getpid();
+  }
+  ipc::become_task(b->task_id);
+  path::chdir(b->cwd, false);
+
+  // Apply posix_spawn_file_actions forwarded from parent (matching Linux child path).
+  bool keep[1025] = {};
+  for (int i = 0; i < b->n_actions; ++i) {
+    const auto& act = b->actions[i];
+    if (act.type == 2) {
+      if (act.newfd >= 0 && act.newfd < 1024) keep[act.newfd] = true;
+    } else if (act.fd >= 0 && act.fd < 1024 && act.type != 1) {
+      keep[act.fd] = true;
+    }
+    if (act.type == 0) {  // OPEN
+      char hp[path::kMax];
+      if (path::resolve(act.path, !(act.oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
+        int lflags = d::open_flags_to_linux(act.oflag, hp);
+        int nfd = open(hp, lflags, act.mode ? act.mode : 0644);
+        if (nfd >= 0 && nfd != act.fd) {
+          dup2(nfd, act.fd);
+          close(nfd);
+        }
+      }
+    } else if (act.type == 1) {  // CLOSE
+      close(act.fd);
+    } else if (act.type == 2) {  // DUP2
+      if (act.fd != act.newfd) dup2(act.fd, act.newfd);
+    } else if (act.type == 3) {  // INHERIT
+      int fl = fcntl(act.fd, F_GETFD);
+      if (fl >= 0) fcntl(act.fd, F_SETFD, fl & ~FD_CLOEXEC);
+    } else if (act.type == 5) {  // CHDIR
+      if (path::chdir(act.path) == 0) set_cwd(path::process_cwd());
+    }
+  }
+  if (b->spawn_flags & 0x4000) {  // POSIX_SPAWN_CLOEXEC_DEFAULT
+    for (int fd = 0; fd < 1024; ++fd) {
+      if (!keep[fd] && fd != kLogFd) close(fd);
+    }
+  }
+  if (b->spawn_flags & 0x400) (void)proc::setsid();
+  else if (b->want_setpgroup) (void)proc::setpgid(0, b->spawn_pgroup);
+  if (b->spawn_flags & 0x04) guest_signals_reset_default(b->sigdefault);
+  if (b->spawn_flags & 0x08) guest_signals_set_mask(current_thread(), b->sigmask);
+
+  char* argv_ptrs[256];
+  int ac = 0;
+  const char* p = b->arg_blob;
+  for (int i = 0; i < b->argc && ac < 255; ++i) {
+    argv_ptrs[ac++] = strdup(p);
+    p += strlen(p) + 1;
+  }
+  argv_ptrs[ac] = nullptr;
+
+  char* envp_ptrs[256];
+  int ec = 0;
+  p = b->env_blob;
+  for (int i = 0; i < b->envc && ec < 255; ++i) {
+    envp_ptrs[ec++] = strdup(p);
+    p += strlen(p) + 1;
+  }
+  envp_ptrs[ec] = nullptr;
+
+  char prog[512];
+  snprintf(prog, sizeof(prog), "%s", b->program);
+  shm::free(b);
+  exec_image(prog, argv_ptrs, envp_ptrs);
+}
+#endif
 
 }  // namespace idroid::proc

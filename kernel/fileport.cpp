@@ -22,6 +22,9 @@
 #include "shm.h"
 #include "signals.h"
 #include "trap.h"
+#if defined(_WIN32)
+#include "pal/windows/win_proc.h"
+#endif
 
 namespace idroid::fileport {
 namespace {
@@ -35,10 +38,19 @@ struct Entry {
   int fd;
   int task;
   bool queued;
+#if defined(_WIN32)
+  uint64_t win_handle;
+  uint8_t win_kind;
+  int win_flags;
+  char win_path[512];
+#endif
 };
 struct Table {
   shm::Lock lock;
   uint64_t next;
+#if defined(_WIN32)
+  uint32_t escrow_win_pid;  // Root ikernel.exe PID holding escrowed handles across sender exit
+#endif
   Entry entries[kSlots];
 };
 Table* table;
@@ -296,7 +308,17 @@ bool is_internal_fd(int fd) {
 }
 
 void init(bool try_pidfd) {
+  if (auto* existing = static_cast<Table*>(shm::get_root(shm::Root::kFileport))) {
+    table = existing;
+    return;
+  }
   table = shm::make<Table>();
+  shm::set_root(shm::Root::kFileport, table);
+#if defined(_WIN32)
+  (void)try_pidfd;
+  table->escrow_win_pid = static_cast<uint32_t>(getpid());
+  return;
+#endif
   for (auto& q : shared) {
     // Place one inherited endpoint at the next fd table boundary before
     // starting the watcher. Growing a shared Linux fd table at fd 2048
@@ -359,7 +381,14 @@ void collect() {
 uint64_t keep(int fd) {
   struct stat st;
   if (fstat(fd, &st) < 0) return 0;
-  bool queued = S_ISREG(st.st_mode);
+#if defined(_WIN32)
+  // The Windows exporter duplicates the file HANDLE itself. Wrapping a regular
+  // file in a Unix SCM_RIGHTS queue would instead export a socket, which the
+  // receiving process cannot resolve as a file.
+  const bool queued = false;
+#else
+  const bool queued = S_ISREG(st.st_mode);
+#endif
   if (queued) {
     shm::Hold hold(table->lock);
     for (unsigned i = 0; i < nshared; ++i) {
@@ -393,7 +422,28 @@ uint64_t keep(int fd) {
       auto& e = table->entries[slot];
       if (e.key) continue;
       key = next * kSlots + slot;
-      e = {key, getpid(), copy, task, queued};
+      e = {};
+      e.key = key;
+      e.owner = getpid();
+      e.fd = copy;
+      e.task = task;
+      e.queued = queued;
+#if defined(_WIN32)
+      uint64_t local_h = 0;
+      if (win::fd_export_handle(copy, &local_h, &e.win_kind, &e.win_flags, e.win_path,
+                                sizeof(e.win_path)) &&
+          local_h != 0) {
+        uint64_t esc = win::win_escrow_handle_to_process(table->escrow_win_pid, local_h);
+        if (esc != 0) {
+          e.owner = static_cast<pid_t>(table->escrow_win_pid);
+          e.win_handle = esc;
+          close(copy);
+          copy = -1;
+        } else {
+          e.win_handle = local_h;
+        }
+      }
+#endif
       break;
     }
   }
@@ -408,10 +458,12 @@ uint64_t keep(int fd) {
     errno = error;
     return 0;
   }
-  owned.emplace(key, copy);
-  if (!queued) {
-    kevent::fd_duplicated(fd, copy);
-    trap::necp_duplicated(fd, copy, true, true);
+  if (copy >= 0) {
+    owned.emplace(key, copy);
+    if (!queued) {
+      kevent::fd_duplicated(fd, copy);
+      trap::necp_duplicated(fd, copy, true, true);
+    }
   }
   return key;
 }
@@ -429,7 +481,15 @@ int copy(uint64_t key) {
     }
     if (!e.owner) return peek_file(e.fd);
     // Keep the owner from recycling e.fd until the host has taken a reference.
+#if defined(_WIN32)
+    if (e.win_handle != 0) {
+      remote = win::win_dup_fd_from_process(static_cast<uint32_t>(e.owner), e.win_handle,
+                                            e.win_kind, e.win_flags, e.win_path);
+      return remote;
+    }
+#else
     if (e.owner != getpid() && client < 0) remote = pidfd::duplicate(e.owner, e.fd);
+#endif
   }
   if (e.owner != getpid()) {
     if (client >= 0) remote = request(key, Op::Copy);
@@ -467,6 +527,12 @@ void port_gone(uint64_t key) {
     }
     slot = {};
   }
+#if defined(_WIN32)
+  if (e.win_handle != 0) {
+    win::win_close_escrow_handle(static_cast<uint32_t>(e.owner), e.win_handle);
+    return;
+  }
+#endif
   if (client >= 0) send_packet(client, {key, Op::Drop, 0});
   if (e.owner != getpid()) {
     ipc::notify_fileport_drop(e.task);

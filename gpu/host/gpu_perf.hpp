@@ -31,6 +31,28 @@
 #pragma once
 #include "frame_hint.hpp"
 
+#if !defined(__ANDROID__)
+
+#include <cstdint>
+
+class GpuPerf {
+ public:
+  explicit GpuPerf(void (*say)(const char* fmt, ...)) { (void)say; }
+  void init() {}
+  void apply_placement() {}
+  void boost_tid(int32_t tid, int nice_val, bool pin) {
+    (void)tid;
+    (void)nice_val;
+    (void)pin;
+  }
+  void place_thread(int32_t tid, const char* name) {
+    (void)tid;
+    (void)name;
+  }
+};
+
+#else  // __ANDROID__
+
 #include <dirent.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -471,3 +493,5 @@ class GpuPerf {
   std::unordered_map<int32_t, std::string> boosted_;
   std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 };
+
+#endif  // __ANDROID__

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#define SYS_getpid          39
+#define SYS_gettid          186
+#define SYS_tkill           200
+#define SYS_futex           202
+#define SYS_getdents64      217
+#define SYS_tgkill          234
+#define SYS_renameat2       316
+#define SYS_memfd_create    319
+#define SYS_copy_file_range 326
+#define SYS_pidfd_open      434
+#define SYS_close_range     436
+#define SYS_pidfd_getfd     438
+#define __NR_getpid         SYS_getpid
+#define __NR_gettid         SYS_gettid
+#define __NR_futex          SYS_futex
+#define __NR_memfd_create   SYS_memfd_create
+#define __NR_getdents64     SYS_getdents64
+#define __NR_renameat2      SYS_renameat2
+#define __NR_tgkill         SYS_tgkill
+#define __NR_pidfd_open     SYS_pidfd_open
+#define __NR_pidfd_getfd    SYS_pidfd_getfd
+#define __NR_close_range    SYS_close_range

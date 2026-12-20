@@ -23,6 +23,8 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <unordered_set>
 
 #include "cred.h"
 #include "darwin.h"
@@ -104,6 +106,45 @@ const Mount& mount_of(const char* guest) {
     }
   }
   return *best;
+}
+
+// Physical allocated bytes (st_blocks * 512) and entry count under a host directory,
+// without following symlinks and without double-counting hard links.
+uint64_t dir_tree_size(const char* root_host, uint64_t* count_out) {
+  struct Frame { std::string path; int depth; };
+  std::vector<Frame> stack;
+  stack.push_back({root_host, 0});
+  std::unordered_set<uint64_t> seen_hardlinks;
+  uint64_t total = 0, count = 0;
+  while (!stack.empty()) {
+    Frame cur = std::move(stack.back());
+    stack.pop_back();
+    DIR* dir = opendir(cur.path.c_str());
+    if (!dir) continue;
+    int dfd = dirfd(dir);
+    std::vector<Frame> subdirs;
+    while (dirent* ent = readdir(dir)) {
+      if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+      struct stat st{};
+      if (fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+      ++count;
+      if (S_ISDIR(st.st_mode)) {
+        total += static_cast<uint64_t>(st.st_blocks) * 512ull;
+        if (cur.depth < 64) subdirs.push_back({cur.path + "/" + ent->d_name, cur.depth + 1});
+      } else {
+        if (st.st_nlink > 1) {
+          uint64_t key = static_cast<uint64_t>(st.st_ino) ^
+                         (static_cast<uint64_t>(st.st_dev) * 0x9e3779b97f4a7c15ull);
+          if (!seen_hardlinks.insert(key).second) continue;
+        }
+        total += static_cast<uint64_t>(st.st_blocks) * 512ull;
+      }
+    }
+    closedir(dir);
+    for (auto& sub : subdirs) stack.push_back(std::move(sub));
+  }
+  if (count_out) *count_out = count;
+  return total;
 }
 
 void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
@@ -541,6 +582,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // so LaunchServices and NSURL bookmarks store real paths instead of collapsing to "/".
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 |
                                     0x2000 | (d::g_macos_ssv ? 0u : 0x4000u) | 0x10000 | 0x20000 |
+                                    0x04000000u /*VOL_CAP_FMT_CLONE_MAPPING*/ |
                                     (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
           uint32_t caps[8] = {fmt_caps,
                               0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 |
@@ -554,7 +596,24 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
         case 0x200000: o.put32(0); break;                // FSSUBTYPE
         case 0x400000: o.put32(0); break;                // OWNER: root
-        case 0x800000: o.put64(total - freeb); break;    // SPACEUSED
+        case 0x800000: {  // SPACEUSED
+          // spaceattributiond sums ATTR_VOL_SPACEUSED across "/", "/private/preboot",
+          // "/private/var/hardware", and "/private/xarts" to compute the iOS system volume
+          // size. Reporting the host filesystem's full used space for all four would
+          // quadruple-count the host disk and overflow diskCapacity.
+          uint64_t used = total - freeb;
+          if (!d::g_macos_ssv) {
+            if (strcmp(guest_path, "/") == 0) {
+              used = 0;
+            } else if (strcmp(guest_path, "/private/preboot") == 0 ||
+                       strcmp(guest_path, "/private/var/hardware") == 0 ||
+                       strcmp(guest_path, "/private/xarts") == 0) {
+              used = dir_tree_size(host_path, nullptr);
+            }
+          }
+          o.put64(used);
+          break;
+        }
         case 0x10000000: case 0x20000000: o.put64(0); break;  // QUOTA_SIZE, RESERVED_SIZE
         case 0x40000000: {
           // ATTRIBUTES: valid then native attribute sets (common, vol, dir, file, fork)
@@ -659,9 +718,16 @@ bool guest_may_write(const struct stat& st, const proc::Cred& cr) {
 // ACL, the protection class, ...) have no place on the host: they are validated, unpacked
 // and dropped, which is what XNU's vnode_setattr does on a file system that has none.
 Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64_t options) {
+#if defined(_WIN32)
+  // Win32 has no filesystem-backed /proc/self/fd. Keep the duplicated
+  // descriptor for metadata, flags, ownership and times.
+  const char* host_path = nullptr;
+  const int fd = held;
+#else
   char host_path[32];
   snprintf(host_path, sizeof host_path, "/proc/self/fd/%d", held);
   const int fd = -1;         // the helpers take the name
+#endif
   const bool follow = true;  // of host_path, which is the file itself
   struct stat st;
   if (fstat(held, &st) != 0) return Sys::fail(d::err(errno));
@@ -811,7 +877,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
     if (int e = d::set_guest_flags(host_path, fd, new_flags, follow)) return Sys::fail(e);
   }
   if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT) {
-    if (utimensat(AT_FDCWD, host_path, ts, 0) != 0) return Sys::fail(d::err(errno));
+    if ((fd >= 0 ? futimens(fd, ts) : utimensat(AT_FDCWD, host_path, ts, 0)) != 0) return Sys::fail(d::err(errno));
   }
   return Sys::ok();
 }
@@ -819,7 +885,12 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 }  // namespace
 
 void init_ino_cache() {
+  if (auto* p = static_cast<InoCache*>(shm::get_root(shm::Root::kInoCache))) {
+    g_ino_cache = p;
+    return;
+  }
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
+  shm::set_root(shm::Root::kInoCache, g_ino_cache);
 }
 
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed) {
@@ -1092,6 +1163,88 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
     }
+    case B_fsctl: case B_ffsctl: {
+      // (path or fd, request, data, options): file-system private requests (APFS 'J'
+      // group, ...). SpaceAttribution queries APFS volume roles, dir-stats, clone groups
+      // and clone mapping; answer volume roles from the mount table and ENOTSUP for
+      // unsupported APFS features so spaceattributiond falls back cleanly to directory
+      // traversal instead of reading zeroed structs.
+      uint32_t req = static_cast<uint32_t>(a[1]);
+      uint32_t len = (req >> 16) & 0x1FFF;
+      if (req == 0x40024a6cu /*APFSIOC_GET_VOLUME_ROLE*/) {
+        if (n == B_fsctl) {
+          char in_path[kDarwinPathMax];
+          if ((e = copy_in_path(a[0], in_path))) { *out = Sys::fail(e); return true; }
+          if ((e = path::resolve(in_path, !(a[3] & 1), hp, gpath))) { *out = Sys::fail(e); return true; }
+        } else {
+          if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
+        }
+        const Mount& m = mount_of(gpath);
+        uint16_t role = 0;
+        if (strcmp(m.on, "/") == 0) role = 0x0001;  // APFS_VOL_ROLE_SYSTEM
+        else if (strcmp(m.on, "/private/var") == 0 || strcmp(m.on, "/System/Volumes/Data") == 0)
+          role = 0x0040;  // APFS_VOL_ROLE_DATA
+        else if (strcmp(m.on, "/private/preboot") == 0 || strcmp(m.on, "/System/Volumes/Preboot") == 0)
+          role = 0x0010;  // APFS_VOL_ROLE_PREBOOT
+        if (a[2]) memcpy(gp<uint8_t>(a[2]), &role, sizeof role);
+        *out = Sys::ok();
+        return true;
+      }
+      if (req == 0xc1104a71u /*APFSIOC_DIR_STATS_OP*/) {
+        // iOS spaceattributiond queries per-directory physical size and child count via
+        // APFSIOC_DIR_STATS_OP (272 bytes, op 3 = path/fd get/set; op 1 = lookup by origin id).
+        // When op 3 returns ENOTSUP, iOS 26 spaceattributiond skips sizing the folder instead
+        // of falling back to traversal, leaving every app at 0 bytes.
+        if (!a[2]) { *out = Sys::fail(d::EINVAL_); return true; }
+        uint8_t resp[272];
+        memcpy(resp, gp<uint8_t>(a[2]), sizeof resp);
+        uint32_t op = 0;
+        memcpy(&op, resp, 4);
+        if (op != 3) { *out = Sys::fail(d::ENOTSUP_); return true; }
+        if (n == B_fsctl) {
+          char in_path[kDarwinPathMax];
+          if ((e = copy_in_path(a[0], in_path))) { *out = Sys::fail(e); return true; }
+          if ((e = path::resolve(in_path, !(a[3] & 1), hp, gpath))) { *out = Sys::fail(e); return true; }
+        } else {
+          char proc[64];
+          snprintf(proc, sizeof proc, "/proc/self/fd/%d", static_cast<int>(a[0]));
+          ssize_t rn = readlink(proc, hp, path::kMax - 1);
+          if (rn <= 0) { *out = Sys::fail(d::EBADF_); return true; }
+          hp[rn] = 0;
+        }
+        struct stat root_st{};
+        if (lstat(hp, &root_st) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+        if (!S_ISDIR(root_st.st_mode)) { *out = Sys::fail(d::ENOTDIR_); return true; }
+        uint64_t count = 0;
+        uint64_t bytes = dir_tree_size(hp, &count);
+        uint64_t flags = 0x4ull;   // SAF mode (bit 2 set, bit 4 inconsistent clear)
+        uint32_t attrs = 0xbu;     // counts clones & purgeables (0x1 | 0x2 | 0x8)
+        uint64_t key = static_cast<uint64_t>(root_st.st_ino);
+        uint64_t zero = 0;
+        memcpy(resp + 0x08, &flags, 8);
+        memcpy(resp + 0x10, &attrs, 4);
+        memcpy(resp + 0x20, &key, 8);
+        memcpy(resp + 0x38, &count, 8);
+        memcpy(resp + 0x40, &bytes, 8);
+        memcpy(resp + 0x48, &zero, 8);
+        memcpy(resp + 0x50, &zero, 8);
+        memcpy(gp<uint8_t>(a[2]), resp, sizeof resp);
+        *out = Sys::ok();
+        return true;
+      }
+      if (req == 0xc0684a87u /*APFSIOC_CLONEGROUP_ITERATE*/ ||
+          req == 0xc0f84a7eu /*APFSIOC_SPEC_TELEM_OP*/ ||
+          req == 0xc0044a75u /*APFSIOC_VOL_ATTRIBUTION_TAG*/ ||
+          req == 0xc0184a76u /*APFSIOC_LIST_ATTRIBUTION_TAGS*/) {
+        *out = Sys::fail(d::ENOTSUP_);
+        return true;
+      }
+      ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
+           static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);
+      if ((req & 0x40000000u) && a[2] && len) memset(gp<uint8_t>(a[2]), 0, len);
+      *out = Sys::ok();
+      return true;
+    }
     case B_mkdir: case B_mkdirat: {
       bool isat = n == B_mkdirat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
@@ -1249,8 +1402,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         // Darwin struct timeval has 64-bit tv_sec and 32-bit tv_usec followed by 4 bytes of padding.
         struct { int64_t sec; int32_t usec; int32_t pad; } dtv[2];
         memcpy(dtv, gp<uint8_t>(a[1]), sizeof dtv);
-        tv[0] = {dtv[0].sec, dtv[0].usec};
-        tv[1] = {dtv[1].sec, dtv[1].usec};
+        tv[0] = {static_cast<decltype(tv[0].tv_sec)>(dtv[0].sec), dtv[0].usec};
+        tv[1] = {static_cast<decltype(tv[1].tv_sec)>(dtv[1].sec), dtv[1].usec};
         tp = tv;
       }
       if (n == B_futimes) {
@@ -1437,7 +1590,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         // the list. Those have no path on the host either: /proc names them "kind:[...]".
         char link[32], target[8];
         snprintf(link, sizeof link, "/proc/self/fd/%d", held);
-        if (readlink(link, target, sizeof target) > 0 && target[0] != '/') *out = Sys::fail(d::EINVAL_);
+        const auto namelen = readlink(link, target, sizeof target);
+        bool vnode = namelen > 0 && target[0] == '/';
+#if defined(_WIN32)
+        vnode = vnode || (namelen >= 3 && target[1] == ':' && target[2] == '/');
+#endif
+        if (namelen > 0 && !vnode) *out = Sys::fail(d::EINVAL_);
         else if (d::is_macos_sealed_fd(held)) *out = Sys::fail(d::EROFS_);
         else *out = do_setattrlist(held, a[1], a[2], a[3], a[4]);
         close(held);

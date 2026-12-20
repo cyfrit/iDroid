@@ -3,7 +3,12 @@
 #pragma once
 #include <cstdint>
 #include <pthread.h>
-#include <ucontext.h>
+
+#include "arch/guest_ctx.h"
+
+#if !defined(__aarch64__)
+struct IdroidCpuEngine;
+#endif
 
 namespace idroid {
 
@@ -23,7 +28,7 @@ struct ThreadHost {
   int32_t host_tid;     // +40
   int32_t in_handler;   // +44
   uint64_t host_tpidr;  // +48: bionic's TLS (entry.S)
-  ucontext_t* in_call;  // +56: the guest's registers while the thread is in a system call, else null
+  GuestContext* in_call;  // +56: the guest's registers while the thread is in a system call, else null
   uint64_t tmp_x15;     // +64: fast-svc scratch for guest x15 (entry.S / trampoline)
   uint64_t tmp_x16;     // +72: fast-svc scratch for guest x16 (entry.S / trampoline)
   uint32_t pending_sigs;   // +80: per-thread pending Darwin signals (checked in entry.S)
@@ -31,11 +36,11 @@ struct ThreadHost {
   int32_t suspend_count;   // +88: Mach thread_suspend outstanding count (checked in entry.S)
   uint32_t traps;          // +92: how many it has made (trap.cpp: when to look at the quiescent counter)
   alignas(16) uint64_t fast_q[64];  // +96: saved guest q0..q31 (512 bytes)
-  alignas(16) ucontext_t fast_uc;   // +608: guest register frame for userspace fast svc
+  alignas(16) GuestContext fast_uc; // +608: guest register frame for userspace fast svc
   // Mach thread_suspend completion state from another thread of the process: whether the
   // thread stands still for suspends, with the guest registers it stands with. Futex words.
   int32_t stopped;
-  ucontext_t* stopped_uc;
+  GuestContext* stopped_uc;
   int32_t call_state;  // 1 in a system call, 2 once a suspender took the call's registers
   // Per-thread guest POSIX signal state (Darwin 32-bit signal masks, bit dsig-1).
   uint32_t sigsuspend_restore_mask;
@@ -58,7 +63,11 @@ struct ThreadHost {
   // fast_q, and thread_get_state reads both for flavor 17 (ARM_NEON_STATE64).
   uint32_t fast_fpsr;
   uint32_t fast_fpcr;
+#if !defined(__aarch64__)
+  IdroidCpuEngine* cpu_engine;
+#endif
 };
+#if defined(__aarch64__)
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x15) == 64);
@@ -75,6 +84,7 @@ static_assert(__builtin_offsetof(mcontext_t, sp) == 256);
 static_assert(__builtin_offsetof(mcontext_t, pc) == 264);
 static_assert(__builtin_offsetof(mcontext_t, pstate) == 272);
 static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
+#endif
 
 // Sets up the calling host thread to run guest code: alternate stack with its
 // ThreadHost, pointer-authentication keys off. Returns the block.
@@ -113,16 +123,16 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 // and THREAD_EXTENDED_INFO priorities are fixed timeshare defaults (31/31/63).
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 void set_dispatchqueue_offset(uint64_t off);
-bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
+bool try_heal_zero_x18_tsd_fault(GuestContext* uc, uint64_t faddr, uint64_t tsd);
 // Where a system call returns to guest code: stops there while the thread is suspended.
-void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
+void stop_if_suspended(ThreadHost* th, GuestContext* uc);
 
 // Guest POSIX signal disposition, mask, sigsuspend, sigaltstack, and sigreturn.
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr);
 int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_addr);
 int guest_sigsuspend(ThreadHost* th, uint32_t dmask);
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
-bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
+bool guest_sigreturn(ThreadHost* th, GuestContext* uc, uint64_t uctx_addr, int infostyle, int* err_out);
 bool guest_signal_is_caught(int dsig);
 bool guest_signal_has_pending(ThreadHost* th);
 bool guest_sigchld_autoreap();
@@ -159,8 +169,10 @@ void install_seccomp();
 
 // regs: x0..x7, sp, pc, x18
 extern "C" void idroid_enter_guest_regs(const uint64_t* regs) __attribute__((noreturn));
-// Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S).
+// Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S on arm64).
 extern "C" void idroid_fast_svc_entry();
+// Userspace svc dispatch (called by entry.S on arm64 and arch_x86_64.cpp on x86-64).
+extern "C" void idroid_fast_svc_dispatch(idroid::ThreadHost* th, idroid::GuestContext* uc);
 // Store one word at a checked guest address, returning -1 on SIGSEGV/SIGBUS.
 extern "C" int idroid_guest_store32(void* addr, uint32_t value);
 // Fault-contained 32-bit atomic compare-exchange on aligned guest memory (entry.S).

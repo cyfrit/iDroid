@@ -61,7 +61,12 @@ std::atomic<bool>* g_panel_on;
 
 void init_panel_power() {
   // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
+  if (auto* p = static_cast<std::atomic<bool>*>(shm::get_root(shm::Root::kPanelPower))) {
+    g_panel_on = p;
+    return;
+  }
   g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+  shm::set_root(shm::Root::kPanelPower, g_panel_on);
 }
 
 namespace {
@@ -926,10 +931,45 @@ void size_disk() {
   struct statfs hs{};
   statfs(hp, &hs);
   const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
-  for (auto& n : g_nodes) {
+  int whole_disk = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    auto& n = g_nodes[i];
+    if (n.id > top) top = n.id;
     if (n.cls != "IOMedia" && n.cls != "AppleAPFSVolume") continue;
     for (auto& kv : n.props.dict)
       if (kv.first == "Size") kv.second.num = size;
+    if (whole_disk < 0 && n.cls == "IOMedia") {
+      const Value* bsd = n.props.get("BSD Name");
+      const Value* whole = n.props.get("Whole");
+      if (bsd && bsd->s == "disk0" && whole && whole->t == Value::kBool && whole->b)
+        whole_disk = static_cast<int>(i);
+    }
+  }
+  // spaceattributiond resolves the boot container's root disk size by walking up parents
+  // in IOService for an IOBlockStorageDevice and then down to its child IOMedia ("Size").
+  // Ensure the whole physical disk sits beneath an IOBlockStorageDevice node.
+  if (whole_disk >= 0) {
+    bool has_blk = false;
+    for (int p = g_nodes[whole_disk].parent; p >= 0; p = g_nodes[p].parent) {
+      if (conforms(g_nodes[p], "IOBlockStorageDevice")) { has_blk = true; break; }
+    }
+    if (!has_blk && g_nodes[whole_disk].parent >= 0) {
+      int par = g_nodes[whole_disk].parent;
+      int blk_idx = static_cast<int>(g_nodes.size());
+      Node blk;
+      blk.name = blk.cls = "IOBlockStorageDevice";
+      blk.chain = {"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"};
+      blk.id = ++top;
+      blk.planes = 1;
+      blk.props.t = Value::kDict;
+      blk.parent = par;
+      blk.children.push_back(whole_disk);
+      g_nodes.push_back(std::move(blk));
+      g_nodes[whole_disk].parent = blk_idx;
+      for (int& c : g_nodes[par].children)
+        if (c == whole_disk) { c = blk_idx; break; }
+    }
   }
 }
 
@@ -1590,7 +1630,10 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
+  // Notify hostlink with `shown_by_host = on_host`: clients that sent 'IDNP'=1 (like
+  // gpu-host --window's PanelInputBridge) skip host-shown frames with zero CPU readback,
+  // while on-demand screenshot tools (panel.py shot) still capture live GPU frames.
+  hostlink::changed(on_host);
   return copied;
 }
 
@@ -2116,7 +2159,11 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
-  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
+  // If the consumer drained the previous entries as we published, it
+  // may have seen the old tail and gone to sleep. Order the store before
+  // re-reading its head. A queue already empty also needs a notification.
+  if (head != tail) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (head == tail || tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
     ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
@@ -3018,7 +3065,12 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 }  // namespace
 
 void init_input() {
+  if (auto* p = static_cast<ButtonReports*>(shm::get_root(shm::Root::kInput))) {
+    g_buttons = p;
+    return;
+  }
   g_buttons = shm::make<ButtonReports>();
+  shm::set_root(shm::Root::kInput, g_buttons);
 }
 
 bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
@@ -3223,13 +3275,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
         if (start >= 0) {
-          std::vector<int> stack = children_in(start, bit);
-          while (!stack.empty()) {
-            int c = stack.front();
-            stack.erase(stack.begin());
-            items.push_back(c);
-            if (options & 1)
-              for (int k : children_in(c, bit)) stack.push_back(k);
+          if (options & 2) {  // kIORegistryIterateParents
+            for (int p = g_nodes[start].parent; p >= 0; p = g_nodes[p].parent) {
+              if (g_nodes[p].planes & bit) items.push_back(p);
+              if (!(options & 1)) break;
+            }
+          } else {
+            std::vector<int> stack = children_in(start, bit);
+            while (!stack.empty()) {
+              int c = stack.front();
+              stack.erase(stack.begin());
+              items.push_back(c);
+              if (options & 1)
+                for (int k : children_in(c, bit)) stack.push_back(k);
+            }
           }
         }
       }
@@ -3998,6 +4057,13 @@ void set_serial(const char* serial) {
   if (g_loaded.load(std::memory_order_acquire)) configure_platform();
 }
 
-void init() { g_latest_motion = shm::make<LatestMotion>(); }
+void init() {
+  if (auto* p = static_cast<LatestMotion*>(shm::get_root(shm::Root::kIokit))) {
+    g_latest_motion = p;
+    return;
+  }
+  g_latest_motion = shm::make<LatestMotion>();
+  shm::set_root(shm::Root::kIokit, g_latest_motion);
+}
 
 }  // namespace idroid::iokit

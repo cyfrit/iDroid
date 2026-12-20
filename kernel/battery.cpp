@@ -81,7 +81,12 @@ void* watch_main(void* arg) {
 }  // namespace
 
 void init() {
+  if (auto* p = static_cast<Shared*>(shm::get_root(shm::Root::kBattery))) {
+    g_shared = p;
+    return;
+  }
   g_shared = new (shm::alloc(sizeof(Shared))) Shared();
+  shm::set_root(shm::Root::kBattery, g_shared);
 }
 
 void enable() {

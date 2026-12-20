@@ -186,7 +186,7 @@ struct Picture {
   uint64_t bytes_per_row;
   bool rgba16f;
 };
-inline constexpr int kMaxFps = 30;
+inline constexpr int kMaxFps = 60;
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.

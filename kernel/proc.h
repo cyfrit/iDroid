@@ -34,6 +34,12 @@ void record_exec_image(const char* guest_path, char* canonical_out, size_t canon
 // copied before the old image goes. Used by the first process, posix_spawn's child and
 // execve.
 [[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
+#if defined(_WIN32)
+// Entry point in a Windows child ikernel.exe process launched via CreateProcessW.
+[[noreturn]] void win_child_enter(void* raw_bundle);
+// Handles _exit() inside a Windows emulated vfork child by resuming the parent.
+bool win_vfork_try_exit(trap::Ctx& c, int exit_code, trap::Sys* out);
+#endif
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
@@ -42,7 +48,7 @@ void stay_if_ending();
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
-trap::Sys fork();
+trap::Sys fork(trap::Ctx& c);
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
 // proc_info(PROC_INFO_CALL_TERMINATE)'s action: send SIGKILL to a guest process (the

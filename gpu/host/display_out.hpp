@@ -12,6 +12,30 @@
 // run as the app's user carries the packets: `relay` is its command line, to which the number
 // of the inherited socket is appended.
 #pragma once
+#if !defined(__ANDROID__)
+
+#include <cstdint>
+#include <string>
+
+class DisplayOut {
+ public:
+  explicit DisplayOut(void (*say)(const char* fmt, ...)) { (void)say; }
+  bool start(uint32_t width, uint32_t height, const std::string& relay) {
+    (void)width;
+    (void)height;
+    (void)relay;
+    return false;
+  }
+  void* window() const { return nullptr; }
+  uint32_t width() const { return 0; }
+  uint32_t height() const { return 0; }
+  bool showing() { return false; }
+  void note_presented() {}
+  void hide() {}
+};
+
+#else  // __ANDROID__
+
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
@@ -461,3 +485,5 @@ class DisplayOut {
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
 };
+
+#endif  // __ANDROID__

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "arch/arch.h"
 #include "darwin.h"
 #include "log.h"
 #include "signals.h"
@@ -314,7 +315,7 @@ void start_worker(const Request& rq) {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&attr, 64 * 1024);
+  pthread_attr_setstacksize(&attr, arch::is_emulated() ? 512 * 1024 : 64 * 1024);
   pthread_t t;
   if (create_host_thread(&t, &attr, host_thread_main, s) != 0) logf("ikernel: workqueue: thread failed");
   pthread_attr_destroy(&attr);
@@ -372,7 +373,26 @@ void park_until_request(Worker* w) {
     w->next_idle = g_idle;
     g_idle = w;
   }
-  while (w->wake.load(std::memory_order_acquire) == 0) futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  arch::on_thread_park(current_thread());
+  bool shrunk_after_idle = false;
+  while (w->wake.load(std::memory_order_acquire) == 0) {
+    if (!shrunk_after_idle) {
+      // A brief pause between gestures should not make the next event
+      // rebuild the process-wide translator cache. Keep one delayed check.
+#if defined(_WIN32)
+      struct timespec ts{60, 0};
+#else
+      struct timespec ts{6, 0};
+#endif
+      long r = futex(&w->wake, FUTEX_WAIT_PRIVATE, 0, &ts);
+      if (r < 0 && errno == ETIMEDOUT && w->wake.load(std::memory_order_acquire) == 0) {
+        shrunk_after_idle = true;
+        arch::on_thread_park(current_thread());
+      }
+    } else {
+      futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+    }
+  }
 }
 
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
@@ -381,12 +401,13 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
 }
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
-  auto& m = c.uc->uc_mcontext;
-  for (int i = 0; i < 31; ++i) m.regs[i] = 0;
-  for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];
-  m.regs[18] = r.x18;
-  m.sp = r.sp;
-  m.pc = r.pc;
+  uint64_t* gx = guest_x(c.uc);
+  for (int i = 0; i < 31; ++i) gx[i] = 0;
+  for (int i = 0; i < 8; ++i) gx[i] = r.x[i];
+  gx[18] = r.x18;
+  guest_sync_tpidrro(c.uc, r.x18);
+  guest_sp(c.uc) = r.sp;
+  guest_pc(c.uc) = r.pc;
   c.th->tsd = r.x18;
   *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = c.th->thread_port;
 }
@@ -488,7 +509,7 @@ int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&attr, 64 * 1024);
+  pthread_attr_setstacksize(&attr, arch::is_emulated() ? 512 * 1024 : 64 * 1024);
   pthread_t t;
   int err = create_host_thread(&t, &attr, host_thread_main, s);
   pthread_attr_destroy(&attr);

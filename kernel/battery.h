@@ -30,6 +30,9 @@ void init();
 // Mark the battery link active (when --battery-socket is served), so interest
 // notifications register even before the first reading arrives.
 void enable();
+#if defined(_WIN32)
+void refresh_windows_power();
+#endif
 bool enabled();
 
 // Wait briefly for the Android provider before the first guest program runs.

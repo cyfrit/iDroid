@@ -13,8 +13,10 @@
 #include <ctime>
 #include <initializer_list>
 
+#include "arch/arch.h"
 #include "commpage.h"
 #include "log.h"
+#include "pal/pal.h"
 #include "signals.h"
 #include "quiescent.h"
 #include "vm.h"
@@ -32,14 +34,16 @@ void put(uint8_t* page, uint32_t off, T v) {
   memcpy(page + off, &v, sizeof v);
 }
 
-uint64_t cntvct() {
-  uint64_t v;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
-  return v;
-}
+uint64_t cntvct() { return pal::virtual_counter(); }
 
 const uint64_t host_rate = host_frequency();
+#if defined(_WIN32)
+// CreateProcess starts a new C++ runtime. Inherit launchd's counter origin
+// before starting any guest threads so Mach deadlines survive IPC.
+uint64_t boot_counter = cntvct();
+#else
 const uint64_t boot_counter = cntvct();
+#endif
 
 // _COMM_PAGE_CPU_QUIESCENT_COUNTER: how many times every CPU has been through the kernel.
 // dispatch_once and os_once keep its value in a token whose work is done, and a later call
@@ -56,51 +60,46 @@ constexpr uint32_t kQuiescentCounter = 0x180;
 // The read-write commpage as ikernel sees it: the guest's own mapping is read-only. The pace lies
 // behind the page, so that a fork's two sides, which share the page until one of them runs a
 // program, share it too.
+#if defined(_WIN32)
+// Windows MapViewOfFile3 requires 64 KiB alignment. Both guest commpages (0xFFFFF4000 and
+// 0xFFFFFC000) sit inside the same 64 KiB block [0xFFFFF0000, 0x1000000000), so back the
+// entire 64 KiB block with one shared section and guard the two unused 16 KiB slots.
+constexpr uint64_t kWinCommpageBase = 0xFFFFF0000ull;
+constexpr size_t kWinCommpageBlock = 0x10000;
+constexpr size_t kWinRoOff = vm::kCommpageRo - kWinCommpageBase;
+constexpr size_t kWinPaceOff = 0x8000;
+constexpr size_t kWinRwOff = vm::kCommpage - kWinCommpageBase;
+struct Shared {
+  uint8_t guard0[kWinRoOff];
+  uint8_t ro_page[vm::kPage];
+  quiescent::Pace pace;
+  uint8_t pad_pace[vm::kPage - sizeof(quiescent::Pace)];
+  uint8_t page[vm::kPage];
+};
+constexpr size_t kSharedSize = kWinCommpageBlock;
+static_assert(offsetof(Shared, ro_page) == kWinRoOff);
+static_assert(offsetof(Shared, page) == kWinRwOff);
+static_assert(sizeof(Shared) == kSharedSize);
+#else
 struct Shared {
   uint8_t page[vm::kPage];
   quiescent::Pace pace;
 };
 constexpr size_t kSharedSize = 2 * vm::kPage;
 static_assert(sizeof(Shared) <= kSharedSize);
+#endif
 // Where it is mapped, for good: a new program's page comes in the old one's place, as a thread of
 // the old program may be in the middle of a step.
 Shared* g_shared = nullptr;
 
-// Host HWCAPs -> Darwin cpu_capabilities64.
-uint64_t capabilities(int ncpu) {
-  unsigned long hw = getauxval(AT_HWCAP), hw2 = getauxval(AT_HWCAP2);
-  uint64_t c = 0x100 /*AdvSIMD*/ | 0x400 /*Vfp*/ | 0x1000 /*Event*/ | 0x2000 /*FMA*/ |
-               0x20 /*Cache64*/ | 0x80 /*FastThreadLocalStorage*/ | 0x800 /*UCNormalMemory*/;
-  c |= static_cast<uint64_t>(ncpu & 0xFF) << 16;
-  if (ncpu == 1) c |= 0x8000;
-  if (hw & HWCAP_FPHP) c |= 0x8;                    // FP16
-  if (hw & HWCAP_ASIMDHP) c |= 0x200;               // AdvSIMD HPFPCvt
-  if (hw & HWCAP_ASIMDFHM) c |= 0x4000;             // FHM
-  if (hw & HWCAP_AES) c |= 0x01000000;              // ARMv8 crypto
-  if (hw & HWCAP_ATOMICS) c |= 0x02000000;          // LSE
-  if (hw & HWCAP_CRC32) c |= 0x04000000;
-  if (hw & HWCAP_SHA512) c |= 0x80000000ull;
-  if (hw & HWCAP_SHA3) c |= 0x100000000ull;
-  if (hw & HWCAP_FCMA) c |= 0x200000000ull;
-  if (hw & HWCAP_FLAGM) c |= 0x10000000000ull;
-  if (hw2 & HWCAP2_FLAGM2) c |= 0x20000000000ull;
-  if (hw & HWCAP_ASIMDDP) c |= 0x40000000000ull;   // DotProd
-  if (hw & HWCAP_ASIMDRDM) c |= 0x80000000000ull;
-  if (hw & HWCAP_SB) c |= 0x200000000000ull;
-  if (hw2 & HWCAP2_FRINT) c |= 0x400000000000ull;
-  if (hw & HWCAP_LRCPC) c |= 0x1000000000000ull;
-  if (hw & HWCAP_ILRCPC) c |= 0x2000000000000ull;
-  if (hw & HWCAP_JSCVT) c |= 0x4000000000000ull;
-  if (hw & HWCAP_PACA) c |= 0x8000000000000ull;    // instructions exist; keys are off
-  if (hw & HWCAP_DCPOP) c |= 0x10000000000000ull;
-  if (hw2 & HWCAP2_DCPODP) c |= 0x20000000000000ull;
-  if (hw & HWCAP_USCAT) c |= 0x40000000000000ull;  // LSE2
-  if (hw & HWCAP_DIT) c |= 0x200000000000000ull;
-  // Never: SME/SME2 (Apple's ABI for them is not the host's), AMX, TPRO.
-  return c;
-}
+uint64_t capabilities(int ncpu) { return arch::guest_capabilities(ncpu); }
 
 }  // namespace
+
+#if defined(_WIN32)
+uint64_t boot_ticks() { return boot_counter; }
+void inherit_boot_ticks(uint64_t ticks) { boot_counter = ticks; }
+#endif
 
 uint64_t frequency() { return kFrequency; }
 
@@ -119,11 +118,7 @@ void update_fast_time(bool allow) {
 }
 
 void quiescent_tick() {
-  const auto now = [] {
-    uint64_t v;
-    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
-    return v;
-  };
+  const auto now = [] { return pal::virtual_counter(); };
   auto& counter = *reinterpret_cast<std::atomic<uint64_t>*>(g_shared->page + kQuiescentCounter);
   quiescent::Claim step;
   if (quiescent::claim(counter, g_shared->pace, now(), host_rate, &step))
@@ -132,6 +127,23 @@ void quiescent_tick() {
 
 void install() {
   const int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-commpage", 1 /*MFD_CLOEXEC*/));
+#if defined(_WIN32)
+  void* shared = fd >= 0 && ftruncate(fd, kSharedSize) == 0
+                     ? mmap(nullptr, kSharedSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+                     : MAP_FAILED;
+  if (shared == MAP_FAILED ||
+      mmap(reinterpret_cast<void*>(kWinCommpageBase), kWinCommpageBlock, PROT_READ,
+           MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
+    fatal("commpage map failed");
+  mprotect(reinterpret_cast<void*>(kWinCommpageBase), vm::kPage, PROT_NONE);
+  mprotect(reinterpret_cast<void*>(kWinCommpageBase + kWinPaceOff), vm::kPage, PROT_NONE);
+  close(fd);
+  for (uint64_t addr : {vm::kCommpage, vm::kCommpageRo}) vm::mark(addr, vm::kPage, true);
+  g_shared = static_cast<Shared*>(shared);
+  g_shared->pace.store(cntvct() & ~1ull, std::memory_order_relaxed);
+  auto* rw = g_shared->page;
+  auto* ro = g_shared->ro_page;
+#else
   void* shared = fd >= 0 && ftruncate(fd, kSharedSize) == 0
                      ? mmap(g_shared, kSharedSize, PROT_READ | PROT_WRITE, MAP_SHARED | (g_shared ? MAP_FIXED : 0), fd, 0)
                      : MAP_FAILED;
@@ -147,6 +159,7 @@ void install() {
   g_shared->pace.store(cntvct() & ~1ull, std::memory_order_relaxed);
   auto* rw = g_shared->page;
   auto* ro = reinterpret_cast<uint8_t*>(vm::kCommpageRo);
+#endif
   int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
   uint64_t caps = capabilities(ncpu);
   struct sysinfo si;
@@ -183,7 +196,18 @@ void install() {
   const uint64_t wall_us = static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
   put<uint64_t>(rw, 0x0A0, wall_us - absolute_time() / (kFrequency / 1000000));
   put<uint8_t>(rw, 0x0C8, 0);                          // no approximate time
+#if !defined(_WIN32)
   mprotect(ro, vm::kPage, PROT_READ);
+#endif
+#if defined(_WIN32)
+  if (memcmp(reinterpret_cast<const void*>(vm::kCommpage), rw, 64) != 0) {
+    fprintf(stderr, "ikernel: FATAL commpage 0x%llx != g_shared->page! first8=0x%llx vs 0x%llx\n",
+            static_cast<unsigned long long>(vm::kCommpage),
+            static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(vm::kCommpage)),
+            static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(rw)));
+    fflush(stderr);
+  }
+#endif
   update_fast_time(!(log_on(Log::kTrap) || log_on(Log::kEnter) || log_on(Log::kCaller)) &&
                    !probes_configured());
   ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu, host counter %llu Hz (CNTFRQ_EL0 %llu)",

@@ -523,7 +523,12 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (create) mkdir(path::shm_dir(), 0777);
     file_of(id, f, sizeof f);
     fd = open(f, create ? O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC : O_RDWR | O_CLOEXEC, 0600);
+#if defined(_WIN32)
+    const off_t backing_len = static_cast<off_t>((len + 0xFFFFull) & ~0xFFFFull);
+    if (fd < 0 || (create && ftruncate(fd, backing_len) != 0)) {
+#else
     if (fd < 0 || (create && ftruncate(fd, static_cast<off_t>(len)) != 0)) {
+#endif
       logf("ikernel: IOSurface %u: %s: %s", id, f, strerror(errno));
       if (fd >= 0) close(fd);
       return false;
@@ -538,6 +543,13 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (addr) vm::release(addr, len);
     return false;
   }
+#if defined(_WIN32)
+  if (in_ram && create) {
+    // Windows pagefile sections have no FALLOC_FL_PUNCH_HOLE; zero newly created surfaces
+    // so recycled surface RAM slots start with a clean state page and zeroed pixels.
+    memset(reinterpret_cast<void*>(addr), 0, static_cast<size_t>(len));
+  }
+#endif
   memobj::bump_maps_gen();
   g_local.push_back({id, addr, len, 1, 0, in_ram, ram_at});
   *out = g_local.back();
@@ -971,8 +983,13 @@ bool layout(Props& p) {
 void port_gone(uint32_t id) { drop_global(id); }
 
 void init() {
+  if (auto* p = static_cast<Table*>(shm::get_root(shm::Root::kIosurface))) {
+    g = p;
+    return;
+  }
   if (!g) g = shm::make<Table>();
   g->next_id = 1;
+  shm::set_root(shm::Root::kIosurface, g);
 }
 
 // How many refused creates this process has logged: allocation failures, and the compressed
@@ -1093,7 +1110,13 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
       int ram_fd = -1;
       uint64_t ram_size = 0, ram_at = 0;
+#if defined(_WIN32)
+      // Align every surface RAM reservation to Windows' 64 KiB MapViewOfFile3 granularity so
+      // every IOSurface (state page + pixels) maps zero-copy with no 64 KiB slot overlap.
+      const uint64_t ram_len = (kStatePage + p.alloc_size + 0xFFFFull) & ~0xFFFFull;
+#else
       const uint64_t ram_len = kStatePage + p.alloc_size;
+#endif
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
       {
         shm::Hold h(g->lock);

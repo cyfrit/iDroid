@@ -21,7 +21,7 @@ char g_log_only[256];
 namespace {
 uint32_t g_full = 0;
 }
-uint32_t g_log_full_mask() { return g_full; }
+uint32_t g_log_full_mask() { return g_full ? g_full : g_log_mask; }
 
 void log_program(const char* base) {
   if (!g_log_only[0]) return;

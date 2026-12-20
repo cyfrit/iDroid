@@ -135,4 +135,20 @@ struct Reply {
   uint64_t out[kScalars];
 };
 
+#if defined(_WIN32)
+// Length-prefixed TCP loopback framing on Windows (replaces AF_UNIX SOCK_SEQPACKET + SCM_RIGHTS).
+// Each request is WinReqFrame + Request + struct_in; each reply is WinRepFrame + Reply + struct_out.
+struct WinReqFrame {
+  uint32_t total_len;   // sizeof(Request) + rq.struct_in_size
+  uint32_t client_pid;  // Win32 GetCurrentProcessId() for DuplicateHandle
+};
+
+struct WinRepFrame {
+  uint32_t total_len;    // sizeof(Reply) + rp.struct_out_size
+  uint32_t reserved;
+  uint64_t dup_handle;   // Win32 section HANDLE duplicated into client_pid (0 if none)
+  uint64_t handle_size;  // byte size of the duplicated section (0 if none)
+};
+#endif
+
 }  // namespace idroid::gpulink

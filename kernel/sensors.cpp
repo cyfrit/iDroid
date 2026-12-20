@@ -29,7 +29,14 @@ int64_t boottime_ns() {
 
 }  // namespace
 
-void init() { g_shared = new (shm::alloc(sizeof(Shared))) Shared(); }
+void init() {
+  if (auto* p = static_cast<Shared*>(shm::get_root(shm::Root::kSensors))) {
+    g_shared = p;
+    return;
+  }
+  g_shared = new (shm::alloc(sizeof(Shared))) Shared();
+  shm::set_root(shm::Root::kSensors, g_shared);
+}
 
 void report_location(const Report& r) {
   const Fix& f = r.fix;

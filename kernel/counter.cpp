@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "commpage.h"
+#include "pal/pal.h"
 
 #include <cerrno>
 #include <ctime>
@@ -8,17 +9,9 @@
 namespace idroid::commpage {
 namespace {
 
-uint64_t cntfrq() {
-  uint64_t f;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
-  return f;
-}
+uint64_t cntfrq() { return pal::virtual_counter_hz(); }
 
-uint64_t cntvct() {
-  uint64_t v;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
-  return v;
-}
+uint64_t cntvct() { return pal::virtual_counter(); }
 
 uint64_t clock_ns(clockid_t id) {
   struct timespec ts;
@@ -38,7 +31,7 @@ uint64_t suspend_offset_ns() {
 // so a preemption there shows as a wide bracket, retried. On the Exynos 2100 CNTFRQ_EL0
 // can read either zero or changing nonzero values while CNTVCT_EL0 runs steadily at 26 MHz.
 // Check even a nonzero register once before forking. Keep its exact rate when within 0.2%.
-uint64_t measure_frequency(uint64_t reported) {
+[[maybe_unused]] uint64_t measure_frequency(uint64_t reported) {
   auto sample = [](uint64_t* ticks, uint64_t* ns) {
     for (int tries = 0;; ++tries) {
       const uint64_t before = raw_ns(), t = cntvct(), after = raw_ns();
@@ -79,8 +72,14 @@ uint64_t reported_frequency() {
 }
 
 uint64_t host_frequency() {
+#if defined(_WIN32)
+  // The PAL synthesizes exactly 24 MHz from QPC, also used by the x86 JIT.
+  // Measuring it independently in each child adds jitter and startup delays.
+  return pal::virtual_counter_hz();
+#else
   static const uint64_t rate = measure_frequency(reported_frequency());
   return rate;
+#endif
 }
 
 }  // namespace idroid::commpage

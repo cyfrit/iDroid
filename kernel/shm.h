@@ -14,6 +14,32 @@ namespace idroid::shm {
 
 // Maps the arena (call once, in the first process).
 void init();
+// Attaches to an existing shared arena in a Windows child process (--win-child).
+void attach_child();
+
+// Named root pointer registry stored inside shm::Header so child processes
+// launched without fork() (Windows CreateProcessW) recover all shared tables.
+enum class Root : uint8_t {
+  kIpc = 0,
+  kIpcNames,
+  kIpcRev,
+  kProc,
+  kFileport,
+  kMemobj,
+  kIosurface,
+  kIokit,
+  kPanelPower,
+  kInput,
+  kBattery,
+  kSensors,
+  kWifi,
+  kTorch,
+  kStatusLock,
+  kInoCache,
+  kCount
+};
+void set_root(Root slot, void* ptr);
+void* get_root(Root slot);
 
 // Allocation from the arena (zeroed). Thread- and process-safe.
 void* alloc(size_t size);

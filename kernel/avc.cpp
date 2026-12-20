@@ -10,6 +10,14 @@
 // selects this implementation for the cache and registration in kernel/avc.h.
 #include "avc.h"
 
+#if !defined(__aarch64__)
+namespace idroid::avc {
+int create(unsigned, void*, void**) { return -12910; }
+int create_hevc(unsigned, void*, void**) { return -12910; }
+int mac_create_session(void*, void*, void*, void*, void*, void*, void*) { return -12910; }
+}  // namespace idroid::avc
+#else
+
 namespace idroid::avc {
 namespace {
 using Ref = void*;
@@ -574,3 +582,4 @@ int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a
   return real_create(a0, a1, a2, a3, a4, a5, a6);
 }
 }  // namespace idroid::avc
+#endif  // __aarch64__

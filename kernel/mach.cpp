@@ -142,13 +142,17 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     }
     case M__kernelrpc_mach_port_allocate_trap: {
       uint32_t n = ipc::port_allocate(static_cast<uint32_t>(a[1]));
+      if (!n && (a[1] == 1 || a[1] == 3)) return 6;  // KERN_RESOURCE_SHORTAGE
       if (!n) return KERN_INVALID_ARGUMENT;
       put<uint32_t>(a[2], n);
       return KERN_SUCCESS;
     }
-    case M__kernelrpc_mach_port_construct_trap:  // (task, options*, context, name*)
-      put<uint32_t>(a[3], ipc::port_construct(a[1], a[2]));
+    case M__kernelrpc_mach_port_construct_trap: {  // (task, options*, context, name*)
+      uint32_t name = ipc::port_construct(a[1], a[2]);
+      if (!name) return 6;  // KERN_RESOURCE_SHORTAGE
+      put<uint32_t>(a[3], name);
       return KERN_SUCCESS;
+    }
     case M__kernelrpc_mach_port_destruct_trap:   // (task, name, srdelta, guard)
       return static_cast<uint64_t>(ipc::port_destruct(static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), a[3]));
     case M__kernelrpc_mach_port_deallocate_trap:

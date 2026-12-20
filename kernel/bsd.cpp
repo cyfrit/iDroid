@@ -1294,7 +1294,14 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 }  // namespace
 
-void init_status_lock() { g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock(); }
+void init_status_lock() {
+  if (auto* p = static_cast<shm::Lock*>(shm::get_root(shm::Root::kStatusLock))) {
+    g_status_lock = p;
+    return;
+  }
+  g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  shm::set_root(shm::Root::kStatusLock, g_status_lock);
+}
 
 void reset_sync_after_fork() {
   bsd_aio::reset();
@@ -1506,7 +1513,13 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
-    case B_exit: do_exit(static_cast<int>(a[0]));
+    case B_exit: {
+#if defined(_WIN32)
+      Sys vf_res;
+      if (proc::win_vfork_try_exit(c, static_cast<int>(a[0]), &vf_res)) return vf_res;
+#endif
+      do_exit(static_cast<int>(a[0]));
+    }
     case B_read: case B_read_nocancel: {
       ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
@@ -2057,7 +2070,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_getppid: return proc::getppid();
     case B_posix_spawn: return proc::posix_spawn(c, a);
     case B_execve: return proc::execve(c, a);
-    case B_fork: return proc::fork();
+    case B_fork: return proc::fork(c);
     case B_wait4: case B_wait4_nocancel: return proc::wait4(c, a);
     case B_pid_suspend: return proc::suspend_resume(static_cast<int32_t>(a[0]), true);
     case B_pid_resume: return proc::suspend_resume(static_cast<int32_t>(a[0]), false);
@@ -2100,7 +2113,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return v.sec >= 0 && v.sec <= 100000000 && v.usec >= 0 && v.usec < 1000000;
       };
       if (!valid(next.value) || !valid(next.interval)) return Sys::fail(d::EINVAL_);
-      itimerval host_next{{next.interval.sec, next.interval.usec}, {next.value.sec, next.value.usec}};
+      using TvSec = decltype(timeval::tv_sec);
+      itimerval host_next{{static_cast<TvSec>(next.interval.sec), next.interval.usec},
+                          {static_cast<TvSec>(next.value.sec), next.value.usec}};
       if (setitimer(static_cast<int>(which), &host_next, nullptr) < 0) return host(-1);
       return Sys::ok();
     }
@@ -2640,16 +2655,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok(len);
     }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
-    case B_fsctl: case B_ffsctl: {
-      // (path or fd, request, data, options): file-system private requests (APFS 'J'
-      // group, ...). Reads answer zeroes: no snapshot, sealed state or device status.
-      uint32_t req = static_cast<uint32_t>(a[1]);
-      uint32_t len = (req >> 16) & 0x1FFF;
-      ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
-           static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);
-      if ((req & 0x40000000u) && a[2] && len) memset(gp<uint8_t>(a[2]), 0, len);
-      return Sys::ok();
-    }
     case B_proc_info: return proc_info(c, a);
     case B_proc_info_extended_id: return proc_info_extended_id(c, a);
     default: {

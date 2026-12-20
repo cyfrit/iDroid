@@ -2,6 +2,26 @@
 
 #include "isa_compat.h"
 
+#if !defined(__aarch64__)
+namespace idroid::isa_compat {
+void init() {}
+bool emulates_address_pac() { return false; }
+bool emulates_generic_pac() { return false; }
+const uint64_t* generic_key() {
+  static const uint64_t kZero[2] = {0, 0};
+  return kZero;
+}
+void set_pacga_stubs(bool) {}
+bool pacga_stubs() { return false; }
+bool emulate(ucontext_t*) { return false; }
+void note_image(uint64_t, uint64_t) {}
+void note_copy(uint64_t, uint64_t, uint64_t) {}
+void forget(uint64_t, uint64_t) {}
+void forget_all() {}
+void reset_after_fork() {}
+}  // namespace idroid::isa_compat
+#else
+
 #include <asm/sigcontext.h>
 #include <sys/auxv.h>
 #include <sys/random.h>
@@ -384,3 +404,4 @@ bool emulate(ucontext_t* uc) {
 }
 
 }  // namespace idroid::isa_compat
+#endif  // __aarch64__

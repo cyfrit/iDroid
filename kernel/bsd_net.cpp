@@ -3074,7 +3074,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       if (!vm::range_in_guest(a[3], sizeof(DarwinTimeval))) return Sys::fail(d::EFAULT_);
       DarwinTimeval dtv;
       memcpy(&dtv, gp<void>(a[3]), sizeof dtv);
-      timeval ltv{dtv.sec, dtv.usec};
+      timeval ltv{static_cast<decltype(ltv.tv_sec)>(dtv.sec), dtv.usec};
       return host(setsockopt(fd, level, opt, &ltv, sizeof ltv));
     }
     if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);

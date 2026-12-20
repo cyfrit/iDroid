@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "memobj.h"
+#include "arch/arch.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -31,6 +32,9 @@
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
+#if defined(_WIN32)
+#include "pal/windows/win_vm.h"
+#endif
 
 namespace idroid::memobj {
 namespace {
@@ -268,7 +272,12 @@ void ensure_table() {
   static bool done = false;
   if (done) return;
   done = true;
+  if (auto* p = static_cast<Table*>(shm::get_root(shm::Root::kMemobj))) {
+    g = p;
+    return;
+  }
   if (!g) g = shm::make<Table>();
+  shm::set_root(shm::Root::kMemobj, g);
 }
 
 // Entries live in files beside the guest root, so every process can open them by name
@@ -446,7 +455,7 @@ bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offs
     }
     done += static_cast<uint64_t>(got);
   }
-  __builtin___clear_cache(static_cast<char*>(staging), static_cast<char*>(staging) + len);
+  arch::on_code_write(reinterpret_cast<uint64_t>(staging), len);
   if (mprotect(staging, len, prot) != 0) {
     munmap(staging, len);
     return false;
@@ -462,7 +471,7 @@ bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offs
     remove_overlap_locked(addr, addr + len);
   }
   bump_maps_gen();
-  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  arch::on_code_write(addr, len);
   return true;
 }
 
@@ -487,7 +496,7 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
   if (r != MAP_FAILED) {
     close(fd);
     if (prot & PROT_EXEC)
-      __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+      arch::on_code_write(addr, len);
     vm::mark(addr, len, true);
     bump_maps_gen();
     return true;
@@ -561,7 +570,13 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
   mkdir(path::shm_dir(), 0777);
   file_of(idx, p, sizeof p);
   int fd = open(p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+#if defined(_WIN32)
+  // Windows MapViewOfFile3 requires 64 KiB placeholder/section multiples for MAP_SHARED.
+  const off_t backing_len = static_cast<off_t>((len + 0xFFFFull) & ~0xFFFFull);
+  if (fd < 0 || ftruncate(fd, backing_len) != 0) {
+#else
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(len)) != 0) {
+#endif
     logf("ikernel: memory entry %d of %llu bytes: %s", idx, (unsigned long long)len, strerror(errno));
     if (fd >= 0) close(fd);
     shm::Hold h(g->lock);
@@ -611,12 +626,22 @@ struct MapInfo {
   char path[path::kMax];
 };
 
+#if !defined(_WIN32)
 thread_local char g_maps_chunk[64 << 10];
 thread_local char g_maps_line[1024];
+#endif
 
 // Streams host mappings from the first one intersecting or following addr.
 template <typename Visit>
 void visit_maps(uint64_t addr, Visit visit) {
+#if defined(_WIN32)
+  // Avoid formatting every mapping into a temporary file for a single address.
+  win::VmRegionInfo v{};
+  while (win::vm_query_region(addr, &v) && v.hi > addr) {
+    if (!visit(v.lo, v.hi, v.offset, v.prot, v.shared, "")) break;
+    addr = v.hi;
+  }
+#else
   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return;
   size_t ll = 0;
@@ -646,6 +671,7 @@ void visit_maps(uint64_t addr, Visit visit) {
   }
   if (!done && ll > 0) parse_line();
   close(fd);
+#endif
 }
 
 bool map_info(uint64_t addr, MapInfo* out) {
@@ -1098,6 +1124,12 @@ namespace {
 // reservation counts as unmapped). Cached per thread and invalidated via g_maps_gen whenever
 // guest mappings change so full mach_vm_region walks run in O(N log N) instead of O(N^2).
 bool host_region(uint64_t at, Region* out) {
+#if defined(_WIN32)
+  win::VmRegionInfo v{};
+  if (!win::vm_query_region(std::max(at, vm::kGuestLo), &v) || v.lo >= vm::guest_hi()) return false;
+  *out = {v.lo, std::min(v.hi, vm::guest_hi()), v.offset, logical_prot(v.lo, v.prot), v.shared};
+  return true;
+#else
   struct MapsSnap {
     uint64_t gen = 0;
     uint64_t ghi = 0;
@@ -1147,6 +1179,7 @@ bool host_region(uint64_t at, Region* out) {
   if (it == snap.regs.end()) return false;
   *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared};
   return true;
+#endif
 }
 
 bool noted_region(uint64_t at, Region* out) {
@@ -1755,7 +1788,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
           return err == EACCES ? 2 : 1;
         }
         if (s.prot & PROT_EXEC) {
-          __builtin___clear_cache(reinterpret_cast<char*>(s.lo), reinterpret_cast<char*>(s.hi));
+          arch::on_code_write(s.lo, s.hi - s.lo);
         }
       }
       vm::note_ro_cache_write(addr, len);
@@ -1839,7 +1872,11 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   if (need_grow) {
     struct stat st;
     if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < file_off + len)
+#if defined(_WIN32)
+      (void)ftruncate(fd, static_cast<off_t>((file_off + len + 0xFFFFull) & ~0xFFFFull));
+#else
       (void)ftruncate(fd, static_cast<off_t>(file_off + len));
+#endif
   }
   uint64_t addr = *addr_io;
   // Reserve the range like an anonymous allocation, then put the object there.
@@ -1909,7 +1946,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   }
   close(fd);
   if (prot & PROT_EXEC)
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    arch::on_code_write(addr, len);
   bump_maps_gen();
   *addr_io = addr;
   ILOG(kVm, "map memory entry %llu (file %d+%#llx) at %#llx+%#llx", (unsigned long long)index, file_id,
@@ -1952,6 +1989,11 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   uint64_t start = vm::round_down(src);
   uint64_t len = vm::round_up(size + off_in_page);
   if (!vm::range_in_guest(start, len)) return 1;
+#if defined(_WIN32)
+  // Materialize deferred source pages before querying contiguous spans.
+  // Kernel file writes do not take user-mode page faults on our behalf.
+  if (!copy) win::vm_ensure_faulted(reinterpret_cast<const void*>(start), len, false);
+#endif
   // Unprotect CoW src before shared remap so share_range sees the real private/shared state,
   // and preserve logical guest protection for both copy and shared paths.
   if (!copy) prepare_write(start, len);
@@ -2071,7 +2113,11 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     if (fd >= 0) {
       struct stat st;
       if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < file_off + len)
-        (void)ftruncate(fd, static_cast<off_t>(file_off + len));
+  #if defined(_WIN32)
+      (void)ftruncate(fd, static_cast<off_t>((file_off + len + 0xFFFFull) & ~0xFFFFull));
+#else
+      (void)ftruncate(fd, static_cast<off_t>(file_off + len));
+#endif
       close(fd);
     }
   }

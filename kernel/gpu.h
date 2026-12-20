@@ -132,4 +132,10 @@ uint32_t surface_row_alignment();
 // reads it as it starts.
 void write_corevideo_alignment();
 
+#if defined(_WIN32)
+// Shared GPU config address in shm for Windows child process propagation (WinSpawnBundle).
+uint64_t win_shared_addr();
+void attach_win_child(uint64_t shared_addr);
+#endif
+
 }  // namespace idroid::gpu

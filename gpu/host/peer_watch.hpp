@@ -4,6 +4,33 @@
 // EPOLLERR) on one epoll thread so long waits (WaitCompletions, display_wait) sleep with
 // zero periodic polling while still waking immediately when a guest process exits.
 #pragma once
+#if defined(_WIN32)
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+
+class PeerWatcher {
+ public:
+  struct Watch {
+    uint64_t id = 0;
+    std::atomic<bool> gone{false};
+    std::atomic<bool> fallback{true};
+  };
+  using OnGone = std::function<void(uint64_t)>;
+  PeerWatcher() = default;
+  ~PeerWatcher() { stop(); }
+  PeerWatcher(const PeerWatcher&) = delete;
+  PeerWatcher& operator=(const PeerWatcher&) = delete;
+  bool start(OnGone) { return true; }
+  void stop() {}
+  std::shared_ptr<Watch> add(intptr_t) { return nullptr; }
+  void remove(uint64_t, intptr_t) {}
+};
+
+#else  // !_WIN32
+
 #include <errno.h>
 #include <pthread.h>
 #include <sys/epoll.h>
@@ -163,3 +190,5 @@ class PeerWatcher {
   OnGone on_gone_;
   std::thread thread_;
 };
+
+#endif  // !_WIN32

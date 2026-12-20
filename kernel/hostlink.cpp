@@ -27,6 +27,8 @@
 #include <string>
 #ifdef __aarch64__
 #include <arm_neon.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
 #endif
 #include <ctime>
 #include <vector>
@@ -74,6 +76,7 @@ constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
+constexpr uint32_t kBgraOptInMagic = 0x47424449;    // 'IDBG' (native BGRA8 frames, zero channel flip)
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
@@ -99,6 +102,7 @@ struct PanelClient {
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
+  bool wants_bgra = false;  // opted into native BGRA8 frames via 'IDBG' (under g_lock)
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -191,6 +195,12 @@ void* touch_main(void* arg) {
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
+    } else if (magic == kBgraOptInMagic) {
+      pthread_mutex_lock(&g_lock);
+      client->wants_bgra = w[0] != 0;
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+      continue;
     } else {
       break;
     }
@@ -213,8 +223,9 @@ uint64_t now_ms() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
 }
 
-// Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
-uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
+// Reads the picture into `out` as RGBA (or native BGRA when `want_bgra` is true).
+// Returns a hash of it, or 0 if there is none.
+uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height, bool want_bgra) {
   auto lock = g_scanout_lock.load();
   auto unlock = g_scanout_unlock.load();
   Picture p;
@@ -229,22 +240,81 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
 #ifdef __aarch64__
   const uint8x16_t kSwiz = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
   const uint8x16_t kAlpha = {0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff};
+#elif defined(__x86_64__) || defined(_M_X64)
+  const __m128i kMaskRB = _mm_set1_epi32(0x00ff00ff);
+  const __m128i kMaskG = _mm_set1_epi32(0x0000ff00);
+  const __m128i kAlphaX86 = _mm_set1_epi32(static_cast<int>(0xff000000u));
 #endif
   for (uint32_t y = 0; y < p.height; ++y) {
     const uint8_t* s = p.pixels + y * p.bytes_per_row;
     if (p.rgba16f) {
+      auto fp16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+        uint32_t exp = (h >> 10) & 0x1fu;
+        uint32_t mant = h & 0x3ffu;
+        uint32_t bits;
+        if (exp == 0) {
+          if (mant == 0) bits = sign;
+          else {
+            exp = 1;
+            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
+            bits = sign | ((exp + 112u) << 23) | ((mant & 0x3ffu) << 13);
+          }
+        } else if (exp == 31) {
+          bits = sign | 0x7f800000u | (mant << 13);
+        } else {
+          bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float f;
+        memcpy(&f, &bits, sizeof f);
+        return f;
+      };
       for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
-        __fp16 ch[4];
+        uint16_t ch[4];
         memcpy(ch, s, sizeof ch);
+        uint8_t rgb[3];
         for (int c = 0; c < 3; ++c) {
-          float v = ch[c];
-          d[c] = v > 0 ? (v >= 1 ? 255 : static_cast<uint8_t>(v * 255 + 0.5f)) : 0;
+          float v = fp16_to_f32(ch[c]);
+          rgb[c] = v > 0 ? (v >= 1 ? 255 : static_cast<uint8_t>(v * 255 + 0.5f)) : 0;
+        }
+        if (want_bgra) {
+          d[0] = rgb[2];
+          d[1] = rgb[1];
+          d[2] = rgb[0];
+        } else {
+          d[0] = rgb[0];
+          d[1] = rgb[1];
+          d[2] = rgb[2];
         }
         d[3] = 0xff;
         uint32_t px;
         memcpy(&px, d, 4);
         h0 = (h0 ^ px) * kPrime;
       }
+      continue;
+    }
+    if (want_bgra) {
+      // Zero-flip native BGRA8 path (used by Windows Direct2D/GDI viewer).
+      const size_t row_bytes = static_cast<size_t>(p.width) * 4;
+      memcpy(d, s, row_bytes);
+      size_t off = 0;
+      for (; off + 32 <= row_bytes; off += 32) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, s + off, 8);
+        memcpy(&w1, s + off + 8, 8);
+        memcpy(&w2, s + off + 16, 8);
+        memcpy(&w3, s + off + 24, 8);
+        h0 = (h0 ^ w0) * kPrime;
+        h1 = (h1 ^ w1) * kPrime;
+        h2 = (h2 ^ w2) * kPrime;
+        h3 = (h3 ^ w3) * kPrime;
+      }
+      for (; off + 4 <= row_bytes; off += 4) {
+        uint32_t px;
+        memcpy(&px, s + off, 4);
+        h0 = (h0 ^ px) * kPrime;
+      }
+      d += row_bytes;
       continue;
     }
     uint32_t x = 0;
@@ -264,6 +334,32 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
       h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
       h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;
       h3 = (h3 ^ vgetq_lane_u64(q1, 1)) * kPrime;
+    }
+#elif defined(__x86_64__) || defined(_M_X64)
+    auto swiz_bgra_to_rgba = [&](__m128i v) -> __m128i {
+      __m128i rb = _mm_and_si128(v, kMaskRB);
+      __m128i rb_swap = _mm_or_si128(_mm_slli_epi32(rb, 16), _mm_srli_epi32(rb, 16));
+      __m128i g = _mm_and_si128(v, kMaskG);
+      return _mm_or_si128(_mm_or_si128(_mm_and_si128(rb_swap, kMaskRB), g), kAlphaX86);
+    };
+    for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
+      __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s));
+      __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 16));
+      __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 32));
+      __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 48));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(d), swiz_bgra_to_rgba(v0));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 16), swiz_bgra_to_rgba(v1));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 32), swiz_bgra_to_rgba(v2));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 48), swiz_bgra_to_rgba(v3));
+      __m128i q0 = _mm_xor_si128(v0, v2);
+      __m128i q1 = _mm_xor_si128(v1, v3);
+      alignas(16) uint64_t lanes[4];
+      _mm_store_si128(reinterpret_cast<__m128i*>(lanes), q0);
+      _mm_store_si128(reinterpret_cast<__m128i*>(lanes + 2), q1);
+      h0 = (h0 ^ lanes[0]) * kPrime;
+      h1 = (h1 ^ lanes[1]) * kPrime;
+      h2 = (h2 ^ lanes[2]) * kPrime;
+      h3 = (h3 ^ lanes[3]) * kPrime;
     }
 #endif
     for (; x < p.width; ++x, s += 4, d += 4) {
@@ -381,6 +477,7 @@ void* serve_client(void* arg) {
       hdr[2] = g_cursor_pos_hdr[1];
       hdr[3] = g_cursor_pos_hdr[2];
     }
+    const bool want_bgra = client.wants_bgra;
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
     if (power_changed || sensor || cursor_pos_changed) {
@@ -395,7 +492,7 @@ void* serve_client(void* arg) {
     }
     scanned_at = now_ms();
     uint32_t w = 0, h = 0;
-    uint64_t hash = scan(&out, &w, &h);
+    uint64_t hash = scan(&out, &w, &h, want_bgra);
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
     sent_hash = hash;
     hdr[0] = kFrameMagic;
@@ -457,6 +554,8 @@ int accept_link(int ls, bool unix_socket) {
   } else {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    int sndbuf = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
   }
   return fd;
 }

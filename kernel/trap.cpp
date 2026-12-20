@@ -22,11 +22,12 @@ namespace {
 
 // The guest's return addresses: lr, then the frame-pointer chain (frames are in guest
 // memory, which is this process's memory).
-void log_frames(int tid, const ucontext_t* uc) {
+void log_frames(int tid, const GuestContext* uc) {
   char buf[1024];
-  int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid, (unsigned long long)uc->uc_mcontext.pc,
-                   (unsigned long long)uc->uc_mcontext.regs[30]);
-  uint64_t fp = uc->uc_mcontext.regs[29];
+  const uint64_t* rx = guest_x(uc);
+  int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid, (unsigned long long)guest_pc(uc),
+                   (unsigned long long)rx[30]);
+  uint64_t fp = rx[29];
   for (int i = 0; i < 24 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
     uint64_t f[2];
     memcpy(f, reinterpret_cast<void*>(fp), 16);
@@ -51,7 +52,7 @@ const char* mach_name(int n) {
   return "?";
 }
 
-static void call(ucontext_t* uc) {
+static void call(GuestContext* uc) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
   Ctx c{uc, current_thread()};
@@ -72,6 +73,7 @@ static void call(ucontext_t* uc) {
       case 2:  // set cthread: the guest's TPIDRRO_EL0, which its code reads from x18
         if (c.th) c.th->tsd = x[0];
         x[18] = x[0];
+        guest_sync_tpidrro(uc, x[0]);
         break;
       case 3:
         x[0] = c.th ? c.th->tsd : x[18];
@@ -100,7 +102,7 @@ static void call(ucontext_t* uc) {
   int n = static_cast<int>(num);
   const uint64_t orig_x0 = x[0];
   const uint64_t orig_x16 = x[16];
-  const uint64_t orig_pstate = uc->uc_mcontext.pstate;
+  const uint64_t orig_pstate = guest_pstate_get(uc);
   uint64_t a[9];
   if (n == 0) {
     n = static_cast<int>(x[0]);
@@ -117,17 +119,17 @@ static void call(ucontext_t* uc) {
     if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
       ILOG(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
            (unsigned long long)a[0], (unsigned long long)a[1],
-           (unsigned long long)uc->uc_mcontext.pc);
+           (unsigned long long)guest_pc(uc));
       return;
     }
     constexpr uint64_t kCarry = 1ull << 29;
     if (err) {
       x[0] = static_cast<uint64_t>(err);
-      uc->uc_mcontext.pstate |= kCarry;
+      guest_pstate_or(uc, kCarry);
     } else {
       x[0] = 0;
       x[1] = 0;
-      uc->uc_mcontext.pstate &= ~kCarry;
+      guest_pstate_and(uc, ~kCarry);
     }
     return;
   }
@@ -153,7 +155,7 @@ static void call(ucontext_t* uc) {
         case gen::B_sendto: case gen::B_sendto_nocancel:
         case gen::B_sendmsg: case gen::B_sendmsg_nocancel:
         case gen::B_flock:
-          c.th->restart_pc = uc->uc_mcontext.pc - 4;
+          c.th->restart_pc = guest_pc(uc) - 4;
           c.th->restart_x0 = orig_x0;
           c.th->restart_x16 = orig_x16;
           c.th->restart_pstate = orig_pstate;
@@ -164,17 +166,17 @@ static void call(ucontext_t* uc) {
       }
     }
     x[0] = static_cast<uint64_t>(r.err);
-    uc->uc_mcontext.pstate |= kCarry;
+    guest_pstate_or(uc, kCarry);
   } else {
     x[0] = r.v0;
     x[1] = r.v1;
-    uc->uc_mcontext.pstate &= ~kCarry;
+    guest_pstate_and(uc, ~kCarry);
   }
 }
 
 // Every system call of the guest. A thread of a process that ends, by another one's doing, neither
 // begins one nor gets back from it.
-void dispatch(ucontext_t* uc) {
+void dispatch(GuestContext* uc) {
   proc::stay_if_ending();
   call(uc);
   proc::stay_if_ending();
