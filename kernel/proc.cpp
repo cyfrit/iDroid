@@ -1794,7 +1794,17 @@ void shed_under_pressure() {
     }
     fclose(f);
   }
-  const auto pressure = memory_pressure().sample(total_kb, avail_kb);
+  // On large-RAM servers (>16 GiB) shared with other host workloads, 20-50 GiB free
+  // can still be <10% of physical MemTotal, falsely triggering critical jetsam kill/respawn
+  // storms. Cap effective MemTotal to max(avail_kb, 16 GiB) so real pressure only triggers
+  // when host MemAvailable actually drops below ~5.6 GiB (35%) / ~1.9 GiB (12%) / ~0.96 GiB (6%).
+  const long eff_total_kb = (total_kb > 16L * 1024 * 1024 && avail_kb > 0)
+                                ? std::max(avail_kb, 16L * 1024 * 1024)
+                                : total_kb;
+  const long eff_avail_kb = (avail_kb > 0 && eff_total_kb > 0)
+                                ? std::min(avail_kb, eff_total_kb)
+                                : avail_kb;
+  const auto pressure = memory_pressure().sample(eff_total_kb, eff_avail_kb);
   if (pressure.incomplete) {
     g->pressure.store(pressure);
     return;
@@ -1809,7 +1819,7 @@ void shed_under_pressure() {
   // extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12 and WebKit/daemons
   // strictly gated on severe (pct < 6). With less host memory shed_levels() sheds the
   // on-demand ones whatever their number from 1.2 GB, and WebKit/daemons from 600 MB.
-  const ShedLevels levels = shed_levels(total_kb);
+  const ShedLevels levels = shed_levels(eff_total_kb);
   int early_appex = 0;
   if (pct >= levels.ondemand_pct && pct < 35) {
     shm::Hold h(g->lock);
@@ -1818,7 +1828,7 @@ void shed_under_pressure() {
       if (is_early_shed_appex(p.path)) ++early_appex;
     }
   }
-  const int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  const int budget = shed_budget(eff_total_kb, eff_avail_kb, swap_total_kb, swap_free_kb, early_appex);
   g->pressure.store({static_cast<int16_t>(budget && pct >= 20 ? 20 : pct), false});
   if (!budget) return;
 

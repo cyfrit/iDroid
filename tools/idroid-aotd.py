@@ -254,8 +254,14 @@ class AotDaemon:
         if loaded:
             self.log(f"pre-mounted {loaded} cached .aot modules from disk (epoch={self.epoch})")
 
-    def enqueue_dsc(self, dylib_name, weight=1):
+    def enqueue_dsc(self, dylib_name, weight=1, from_hot_poll=False):
         if not dylib_name or dylib_name in self.base_dylibs:
+            return
+        is_fast = dylib_name in FAST_DYLIBS
+        # Non-curated DSC dylibs are ONLY considered from real CPU hot-poll samples (kind=3),
+        # never from one-off cold miss notifications (kind=1). Prevents compiling 100+ MiB cold
+        # background frameworks like GeoServices, AppleCV3D, ANECompiler, IntelligencePlatformCore.
+        if not is_fast and not from_hot_poll:
             return
         key = f"dsc:{dylib_name}"
         with self.lock:
@@ -265,8 +271,7 @@ class AotDaemon:
                 return
             hits = self.mod_hot_hits[key] + weight
             self.mod_hot_hits[key] = hits
-            is_fast = dylib_name in FAST_DYLIBS
-            if not is_fast and hits < 3:
+            if not is_fast and hits < 25:
                 return
             self.pending.add(key)
         prio = 1 if is_fast else 2
@@ -276,9 +281,14 @@ class AotDaemon:
     def enqueue_app(self, host_path, base_va, app_hash):
         if not host_path or not os.path.exists(host_path):
             return
-        is_user_app = "/Bundle/Application/" in host_path
-        is_sys_app = ".app/" in host_path and "/PlugIns/" not in host_path
-        if not (is_user_app or is_sys_app):
+        # Only compile user-installed Apps (excluding extensions/widgets) — skips cold system
+        # daemons like identityservicesd (42 MiB) and widget extensions.
+        is_user_app = (
+            "/Bundle/Application/" in host_path
+            and "/PlugIns/" not in host_path
+            and ".appex/" not in host_path
+        )
+        if not is_user_app:
             return
         try:
             st = os.stat(host_path)
@@ -326,7 +336,8 @@ class AotDaemon:
 
         cmd = [
             "taskset", "-c", self.args.cpus,
-            "nice", "-n", "10",
+            "ionice", "-c", "3",
+            "nice", "-n", "15",
             self.aot_bin,
             "--cache-dir", self.dsc_dir,
             "--no-hle",
@@ -462,10 +473,10 @@ class AotDaemon:
                             key = f"dsc:{d}"
                             if key in self.key_to_slot:
                                 self.mod_hot_hits[key] += 1
-                                if self.mod_hot_hits[key] == 40:
+                                if self.mod_hot_hits[key] == 80:
                                     self.maybe_enqueue_pgo_upgrade(key)
                             else:
-                                self.enqueue_dsc(d)
+                                self.enqueue_dsc(d, weight=1, from_hot_poll=True)
 
             now = time.monotonic()
             if now - self.last_hot_flush > 30.0:
@@ -490,8 +501,8 @@ def main():
     ap.add_argument("--aot-bin", default="/home/gpu/idroid/repo/tools/idroid-aot/idroid-aot")
     ap.add_argument("--base-aot", default="/home/gpu/idroid/data/idroid_aot_v1.bin")
     ap.add_argument("--sock", default="/tmp/idroid-aotd.sock")
-    ap.add_argument("--cpus", default="32-127")
-    ap.add_argument("--jobs", type=int, default=64)
+    ap.add_argument("--cpus", default="32-47")
+    ap.add_argument("--jobs", type=int, default=16)
     args = ap.parse_args()
 
     daemon = AotDaemon(args)

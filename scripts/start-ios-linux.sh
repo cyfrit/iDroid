@@ -22,8 +22,8 @@ ulimit -n 65536 || true
 mkdir -p ~/idroid/logs ~/idroid/gpu-home/tmp ~/idroid/data/aot-cache
 
 PIN_CPUS="${IDROID_PIN_CPUS:-0-15}"
-AOTD_CPUS="${IDROID_AOTD_CPUS:-32-127}"
-AOTD_JOBS="${IDROID_AOTD_JOBS:-64}"
+AOTD_CPUS="${IDROID_AOTD_CPUS:-32-47}"
+AOTD_JOBS="${IDROID_AOTD_JOBS:-16}"
 GUEST_NCPU="${IDROID_NCPU:-8}"
 
 # 0. Start idroid-aotd background LLVM-18 on-demand + Auto-PGO compiler daemon on idle cores

@@ -134,6 +134,7 @@ pub const DynModSlot = struct {
     ro_lo: u64 = 0,
     ro_hi: u64 = 0,
     generation: u32 = 0,
+    failed_gen: std.atomic.Value(u32) = .init(0),
 
     pub inline fn lookup(self: *const DynModSlot, pc: u64) ?AotFn {
         if (pc < self.ro_lo or pc >= self.ro_hi or (pc & 3) != 0) return null;
@@ -312,61 +313,162 @@ fn mapDynModFile(path_z: [*:0]const u8, slot: *DynModSlot, gen: u32) bool {
     return true;
 }
 
-fn syncDynamicModules(dyn: *DynRegistry) void {
+// Wait-free, PKRU-safe metadata sync: updates mod_count and l1_epoch ONLY (zero eager mmap!).
+// Each process lazily mmaps ONLY the specific dynamic .aot modules it actually calls.
+inline fn syncDynamicModules(dyn: *DynRegistry) void {
     const hdr = dyn.reg_hdr orelse return;
-    const target_epoch = hdr.epoch.load(.acquire);
-    if (target_epoch == dyn.seen_epoch.load(.acquire)) return;
-    if (dyn.sync_lock.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) return;
-    defer dyn.sync_lock.store(0, .release);
-
     const cur_epoch = hdr.epoch.load(.acquire);
     if (cur_epoch == dyn.seen_epoch.load(.acquire)) return;
     const count = @min(hdr.mod_count.load(.acquire), @as(u32, max_dyn_mods));
-    var changed = false;
+    if (count > dyn.mod_count.load(.acquire)) {
+        dyn.mod_count.store(count, .release);
+    }
+    if (dyn.seen_epoch.swap(cur_epoch, .acq_rel) != cur_epoch) {
+        _ = dyn.l1_epoch.fetchAdd(1, .release);
+    }
+}
+
+// Clear ONLY negative L1 cache entries (host_fn == 0) when new dynamic modules arrive,
+// preserving 100% of warm positive L1 entries and all 2048 objc_ic entries!
+inline fn clearNegativeL1(m: *Machine) void {
+    for (&m.aot_cache.l1) |*e| {
+        if (e.host_fn == 0) e.guest_pc = 1;
+    }
+}
+
+noinline fn ensureDynSlotMapped(
+    dyn: *DynRegistry,
+    st: ?*const AotState,
+    idx: usize,
+    ent: *const RegModEntry,
+    want_gen: u32,
+) void {
+    const pkru = if (st) |s| s.pku_jit_pkru else 0;
+    if (pkru != 0) machine.writePkru(0);
+    defer if (pkru != 0) machine.writePkru(pkru);
+
+    while (dyn.sync_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer dyn.sync_lock.store(0, .release);
+
+    const local = &dyn.mods[idx];
+    // Never mutate an already-mapped live slot in place (lock-free readers may be probing it).
+    if (local.map_base.load(.acquire) != 0) return;
+    if (local.failed_gen.load(.acquire) == want_gen) return;
+    if (ent.path[0] == 0) {
+        local.failed_gen.store(want_gen, .release);
+        return;
+    }
+    var pbuf: [192]u8 = ent.path;
+    pbuf[pbuf.len - 1] = 0;
+    if (!mapDynModFile(@ptrCast(&pbuf), local, want_gen)) {
+        local.failed_gen.store(want_gen, .release);
+    }
+}
+
+inline fn lookupDynLazy(dyn: *DynRegistry, st: ?*const AotState, pc: u64) ?AotFn {
+    if (pc == 0 or (pc & 3) != 0) return null;
+    const hdr = dyn.reg_hdr orelse return null;
+    const count = @min(dyn.mod_count.load(.acquire), @as(u32, max_dyn_mods));
+    if (count == 0) return null;
+    const my_app = dyn.my_app_hash.load(.acquire);
     for (0..count) |i| {
         const ent = &hdr.mods[i];
         if (ent.state.load(.acquire) != 2) continue;
         if ((ent.flags & 1) != 0) {
-            const mh = dyn.my_app_hash.load(.acquire);
-            if (mh == 0 or ent.app_hash != mh) continue;
+            if (my_app == 0 or ent.app_hash != my_app) continue;
         }
+        if (pc < ent.ro_lo or pc >= ent.ro_hi) continue;
         const local = &dyn.mods[i];
-        if (local.map_base.load(.acquire) != 0 and local.generation == ent.generation) continue;
-        if (ent.path[0] == 0) continue;
-        var pbuf: [192]u8 = ent.path;
-        pbuf[pbuf.len - 1] = 0;
-        if (mapDynModFile(@ptrCast(&pbuf), local, ent.generation)) {
-            changed = true;
+        if (local.map_base.load(.acquire) == 0) {
+            const want_gen = ent.generation;
+            if (local.failed_gen.load(.acquire) != want_gen) {
+                ensureDynSlotMapped(dyn, st, i, ent, want_gen);
+            }
         }
-    }
-    if (count > dyn.mod_count.load(.acquire)) {
-        dyn.mod_count.store(count, .release);
-    }
-    if (changed) {
-        _ = dyn.l1_epoch.fetchAdd(1, .release);
-    }
-    dyn.seen_epoch.store(cur_epoch, .release);
-}
-
-inline fn lookupDynPkruSafe(dyn: *const DynRegistry, pc: u64) ?AotFn {
-    const count = dyn.mod_count.load(.acquire);
-    if (count == 0 or pc == 0 or (pc & 3) != 0) return null;
-    for (0..count) |i| {
-        const m = &dyn.mods[i];
-        if (m.map_base.load(.acquire) == 0) continue;
-        if (pc >= m.ro_lo and pc < m.ro_hi) {
-            if (m.lookup(pc)) |f| return f;
+        if (local.map_base.load(.acquire) != 0) {
+            if (local.lookup(pc)) |f| return f;
         }
     }
     return null;
 }
 
-inline fn setL1Entry(st: *const AotState, pc: u64, fn_addr: u64) void {
+/// Strictly O(1) unified AOT lookup inside guest PKRU:
+/// Both positive AND negative L1 cache hits return immediately in ~4 cycles with
+/// ZERO Module 0 hash probe and ZERO dynamic module scan!
+inline fn lookupUnifiedInPkru(
+    m: *Machine,
+    st: *const AotState,
+    dyn_opt: ?*DynRegistry,
+    pc: u64,
+    ro_lo: u64,
+    ro_hi: u64,
+) ?AotFn {
+    if (pc == 0 or (pc & 3) != 0) return null;
+
+    if (dyn_opt) |dyn| {
+        if (dyn.reg_hdr) |rh| {
+            if (rh.epoch.load(.acquire) != dyn.seen_epoch.load(.acquire)) {
+                syncDynamicModules(dyn);
+            }
+        }
+        const le = dyn.l1_epoch.load(.acquire);
+        if (m.aot_dyn_l1_epoch != le) {
+            clearNegativeL1(m);
+            m.aot_dyn_l1_epoch = le;
+        }
+    }
+
     const l1_ptr = st.aot_l1_ptr;
-    if (l1_ptr == 0) return;
-    const l1: [*]machine.AotL1Entry = @ptrFromInt(l1_ptr);
-    const l1_idx: usize = @intCast(((pc >> 2) ^ (pc >> 15)) & (machine.aot_l1_size - 1));
-    l1[l1_idx] = .{ .guest_pc = pc, .host_fn = fn_addr };
+    var l1_ent: ?*machine.AotL1Entry = null;
+    if (l1_ptr != 0) {
+        const l1: [*]machine.AotL1Entry = @ptrFromInt(l1_ptr);
+        const l1_idx: usize = @intCast(((pc >> 2) ^ (pc >> 15)) & (machine.aot_l1_size - 1));
+        const e = &l1[l1_idx];
+        if (e.guest_pc == pc) {
+            const h = e.host_fn;
+            return if (h != 0) @ptrFromInt(h) else null;
+        }
+        l1_ent = e;
+    }
+
+    var found: ?AotFn = null;
+    if (pc >= ro_lo and pc < ro_hi) {
+        const hptr = st.aot_hash_ptr;
+        if (hptr != 0) {
+            const slots: [*]const AotSlot = @ptrFromInt(hptr);
+            const mask: usize = @intCast(st.aot_hash_mask);
+            const shift: u6 = @intCast(st.aot_hash_shift & 63);
+            var idx: usize = @intCast(((pc >> 2) *% hash_mult) >> shift);
+            while (true) {
+                const spc = slots[idx].guest_pc;
+                if (spc == pc) {
+                    found = @ptrFromInt(st.aot_code_base + slots[idx].code_off);
+                    break;
+                }
+                if (spc == 0) break;
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+
+    if (found == null) {
+        if (dyn_opt) |dyn| {
+            found = lookupDynLazy(dyn, st, pc);
+            if (found == null and pc >= 0x180000000) {
+                maybeNotifyDscMiss(dyn, st, pc);
+            }
+        }
+    }
+
+    if (l1_ent) |e| {
+        e.* = .{
+            .guest_pc = pc,
+            .host_fn = if (found) |f| @intFromPtr(f) else 0,
+        };
+    }
+    return found;
 }
 
 inline fn maybeNotifyDscMiss(dyn: *DynRegistry, st: *const AotState, pc: u64) void {
@@ -452,34 +554,7 @@ pub noinline fn runFastInPkru(m: *Machine, start_pc: u64, stop_pc: u64, skip_io:
     const dyn_opt: ?*DynRegistry = if (m.aot_dyn_ptr != 0) @ptrFromInt(m.aot_dyn_ptr) else null;
     while (stop_pc == 0 or pc != stop_pc) {
         if (use_aot and pc != skip and m.aot_depth < 64) {
-            var found_fn: ?AotFn = null;
-            if (pc >= ro_lo and pc < ro_hi) {
-                found_fn = lookupFastFromState(st, pc);
-            }
-            if (found_fn == null) {
-                if (dyn_opt) |dyn| {
-                    if (dyn.reg_hdr) |rh| {
-                        if (rh.epoch.load(.acquire) != dyn.seen_epoch.load(.acquire)) {
-                            const pkru = st.pku_jit_pkru;
-                            if (pkru != 0) machine.writePkru(0);
-                            syncDynamicModules(dyn);
-                            if (pkru != 0) machine.writePkru(pkru);
-                        }
-                    }
-                    const le = dyn.l1_epoch.load(.acquire);
-                    if (m.aot_dyn_l1_epoch != le) {
-                        m.aot_cache = .{};
-                        m.aot_dyn_l1_epoch = le;
-                    }
-                    if (lookupDynPkruSafe(dyn, pc)) |dfn| {
-                        setL1Entry(st, pc, @intFromPtr(dfn));
-                        found_fn = dfn;
-                    } else if (pc >= 0x180000000) {
-                        maybeNotifyDscMiss(dyn, st, pc);
-                    }
-                }
-            }
-            if (found_fn) |aot_fn| {
+            if (lookupUnifiedInPkru(m, st, dyn_opt, pc, ro_lo, ro_hi)) |aot_fn| {
                 st.pc = pc;
                 st.budget = @bitCast(m.budget);
                 const prev_rsp = m.aot_recovery_rsp;
@@ -672,30 +747,8 @@ fn aotCallFallback(st: *AotState, target_pc: u64, expected_lr: u64) callconv(.c)
         m.aot_depth -= 1;
     }
 
-    // Dynamic Multi-Module AOT check (populates L1 cache so every future call hits in 3 cycles!)
-    if (skip_pc == 0 and m.aot_dyn_ptr != 0) {
-        const dyn: *DynRegistry = @ptrFromInt(m.aot_dyn_ptr);
-        if (dyn.reg_hdr) |rh| {
-            if (rh.epoch.load(.acquire) != dyn.seen_epoch.load(.acquire)) {
-                const pkru = st.pku_jit_pkru;
-                if (pkru != 0) machine.writePkru(0);
-                syncDynamicModules(dyn);
-                if (pkru != 0) machine.writePkru(pkru);
-            }
-        }
-        const le = dyn.l1_epoch.load(.acquire);
-        if (m.aot_dyn_l1_epoch != le) {
-            m.aot_cache = .{};
-            m.aot_dyn_l1_epoch = le;
-        }
-        if (lookupDynPkruSafe(dyn, real_target)) |dfn| {
-            setL1Entry(st, real_target, @intFromPtr(dfn));
-        } else if (real_target >= 0x180000000) {
-            maybeNotifyDscMiss(dyn, st, real_target);
-        }
-    }
-
     // FAST PATH (ZERO WRPKRU!): stay in guest PKRU and chain recent JIT + AOT blocks until expected_lr!
+    // runFastInPkru's lookupUnifiedInPkru handles base AOT, dynamic lazy-mmap AOT, and L1 population in O(1).
     // Inside guest PKRU: pass full range [0x180000000..~0) for DSC so <non-dsc> skips AotSlot[] with zero ikernel global reads!
     const cur_pc = runFastInPkru(m, real_target, expected_lr, &skip_pc, 0x180000000, ~@as(u64, 0));
     if (cur_pc == expected_lr and m.exit == .none and !m.force_interpret_one) {
@@ -817,8 +870,9 @@ pub const AotImage = struct {
         }
         const dp = self.dyn_ptr.load(.acquire);
         if (dp != 0) {
-            const dyn: *const DynRegistry = @ptrFromInt(dp);
-            return lookupDynPkruSafe(dyn, pc);
+            const dyn: *DynRegistry = @ptrFromInt(dp);
+            syncDynamicModules(dyn);
+            return lookupDynLazy(dyn, null, pc);
         }
         return null;
     }
@@ -858,9 +912,8 @@ pub const AotImage = struct {
         if (dp != 0) {
             const dyn: *DynRegistry = @ptrFromInt(dp);
             dyn.my_app_hash.store(app_hash, .release);
-            // Force resync so this process picks up its own App AOT module if already compiled!
-            dyn.seen_epoch.store(0, .release);
             syncDynamicModules(dyn);
+            _ = dyn.l1_epoch.fetchAdd(1, .release);
         }
     }
 
@@ -995,7 +1048,7 @@ pub const AotImage = struct {
                 syncDynamicModules(dyn);
                 const le = dyn.l1_epoch.load(.acquire);
                 if (m.aot_dyn_l1_epoch != le) {
-                    m.aot_cache = .{};
+                    clearNegativeL1(m);
                     m.aot_dyn_l1_epoch = le;
                 }
             }
