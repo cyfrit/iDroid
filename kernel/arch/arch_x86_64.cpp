@@ -43,6 +43,14 @@ uint32_t selected_cpu_mode() {
 
 uint64_t clock_ns_bridge(void*, uint32_t) { return pal::monotonic_raw_ns(); }
 
+uint32_t in_place_svc_bridge(void* ctx_ptr, uint64_t expected_pc) {
+  auto* th = static_cast<ThreadHost*>(ctx_ptr);
+  GuestContext* ctx = &th->fast_uc;
+  idroid_fast_svc_dispatch(th, ctx);
+  x86_64_before_guest_run(th, ctx);
+  return (ctx->r->pc == expected_pc) ? 1u : 0u;
+}
+
 bool cpu_fault_bridge(uint64_t rip, uint64_t host_fault_addr, bool is_write,
                       uint64_t* out_recovery_rip, uint64_t* out_recovery_rax) {
   return idroid_cpu_handle_fault(t_engine, rip, host_fault_addr, is_write, out_recovery_rip,
@@ -66,6 +74,7 @@ IdroidCpuEngine* ensure_engine(ThreadHost* th) {
   if (!eng) fatal("idroid_cpu_create failed");
   th->cpu_engine = eng;
   th->fast_uc.r = idroid_cpu_regs(eng);
+  idroid_cpu_set_svc_callback(eng, in_place_svc_bridge, th);
   t_engine = eng;
   return eng;
 }
@@ -173,6 +182,46 @@ bool has_feature(Feature f) {
 void init_cpu_backend() { pal::register_cpu_fault_callback(cpu_fault_bridge); }
 
 }  // namespace idroid::arch
+
+extern "C" void idroid_enter_guest_state(const uint64_t* state) {
+  using namespace idroid;
+  // state: arm_thread_state64 (x0..x28, fp(29), lr(30), sp(31), pc(32), cpsr(33))
+  uint64_t regs[11];
+  for (int i = 0; i < 8; ++i) regs[i] = state[i];
+  regs[8] = state[31];
+  regs[9] = state[32];
+  regs[10] = state[18];
+  if (arch::t_in_loop) {
+    idroid_enter_guest_regs(regs);
+  }
+  ThreadHost* th = current_thread();
+  if (!th) th = thread_prepare();
+  IdroidCpuEngine* eng = arch::ensure_engine(th);
+  idroid_cpu_set_guest_range(eng, vm::kGuestLo, vm::guest_hi());
+  idroid_cpu_flush_local(eng);
+  arch::t_in_loop = true;
+  if (setjmp(arch::t_exec_jmp) != 0) {
+    // execve() redirected here via t_exec_regs
+    arch::load_initial_regs(th, eng, arch::t_exec_regs);
+  } else {
+    IdroidCpuRegs* r = idroid_cpu_regs(eng);
+    memset(r, 0, sizeof(*r));
+    for (int i = 0; i < 31; ++i) r->x[i] = state[i];
+    r->sp = state[31];
+    r->pc = state[32];
+    r->nzcv = static_cast<uint32_t>(state[33] & 0xf0000000ull);
+    r->tpidrro_el0 = state[18];
+    th->fast_uc.r = r;
+    th->fast_uc.pstate_shadow = r->nzcv;
+  }
+  GuestContext* ctx = &th->fast_uc;
+  while (true) {
+    x86_64_before_guest_run(th, ctx);
+    IdroidCpuExit ex = idroid_cpu_run(eng);
+    if (ex.kind == IDROID_CPU_EXIT_NONE) continue;
+    x86_64_handle_guest_trap(th, ctx, ex);
+  }
+}
 
 extern "C" void idroid_enter_guest_regs(const uint64_t* regs) {
   using namespace idroid;

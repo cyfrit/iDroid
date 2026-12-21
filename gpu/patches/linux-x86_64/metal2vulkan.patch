@@ -1,0 +1,262 @@
+From 887897838777ae0b70a9806acf421ffa08b12147 Mon Sep 17 00:00:00 2001
+From: iDroid Dev <dev@idroid.local>
+Date: Sat, 19 Dec 2026 18:55:30 +0000
+Subject: [PATCH] Integrate decoded ASTC transfers and retain idle GPU
+ allocations across gestures
+
+---
+ crates/metal2vulkan-runtime/src/blit.rs    | 60 ++++++++++++++
+ crates/metal2vulkan-runtime/src/memory.rs  |  8 +-
+ crates/metal2vulkan-runtime/src/texture.rs | 94 +++++++++++++++++++++-
+ 3 files changed, 155 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index 825e597..83121d3 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -770,6 +770,65 @@ impl BlitCommandEncoder {
+             let way = (option, into_image);
+             return self.sample_copy(texture, (at, size), buffer, layout, way);
+         }
++        // Decoded ASTC texture upload from host-visible staging buffer: decode ASTC blocks into
++        // RGBA8/RGBA16F texels and upload to the decoded backing VkImage.
++        if into_image && texture.format_emulation() == FormatEmulation::Decoded {
++            if let Some(astc) = metal2vulkan::bind::AstcDecode::of(texture.descriptor().pixel_format) {
++                if let Some(host_ptr) = buffer.contents() {
++                    let [w, h, d] = size;
++                    if w == 0 || h == 0 || d == 0 {
++                        return Ok(());
++                    }
++                    let [bw, bh] = astc.block_extent();
++                    let across = w.div_ceil(bw) as usize;
++                    let down = h.div_ceil(bh) as usize;
++                    let depth = d as usize;
++                    let row_bytes = across * (metal2vulkan::bind::AstcDecode::BLOCK_BYTES as usize);
++                    let src_bpr = if layout.bytes_per_row == 0 { row_bytes } else { layout.bytes_per_row as usize };
++                    let src_bpi = if layout.bytes_per_image == 0 { src_bpr * down } else { layout.bytes_per_image as usize };
++                    let base_off = layout.offset as usize;
++                    let buf_len = buffer.length() as usize;
++                    let mut packed = vec![0u8; row_bytes * down * depth];
++                    for z in 0..depth {
++                        for r in 0..down {
++                            let src_off = base_off + z * src_bpi + r * src_bpr;
++                            let dst_off = (z * down + r) * row_bytes;
++                            if src_off + row_bytes <= buf_len {
++                                // SAFETY: bounds checked against buffer.length() and packed.len().
++                                unsafe {
++                                    std::ptr::copy_nonoverlapping(
++                                        host_ptr.as_ptr().add(src_off),
++                                        packed.as_mut_ptr().add(dst_off),
++                                        row_bytes,
++                                    );
++                                }
++                            }
++                        }
++                    }
++                    let texels = astc.form(metal2vulkan::bind::AstcTexels::Unorm8);
++                    let bpp = astc.texel_bytes(texels) as u64;
++                    let decoded = astc.decode(texels, &packed, size);
++                    let dec_bpr = u64::from(w) * bpp;
++                    let dec_bpi = dec_bpr * u64::from(h);
++                    let region = crate::Region {
++                        origin: at.origin,
++                        size,
++                    };
++                    texture.replace_region_decoded_mode(
++                        region,
++                        at.level,
++                        at.slice,
++                        crate::HostBytes::from(decoded.as_slice()),
++                        dec_bpr,
++                        dec_bpi,
++                        true,
++                    )?;
++                    self.building().keep_texture(texture);
++                    self.building().keep(buffer);
++                    return Ok(());
++                }
++            }
++        }
+         // A Managed buffer's GPU side is its device copy, where it has one.
+         let (vk_buffer, base) = buffer.device_range();
+         let lies = Lies {
+@@ -2499,5 +2558,6 @@ fn filtered(emulation: FormatEmulation) -> bool {
+             | FormatEmulation::AlphaInRed
+             | FormatEmulation::RotatedView
+             | FormatEmulation::XChannel
++            | FormatEmulation::Decoded
+     )
+ }
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 9f225d7..c476d54 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -66,7 +66,7 @@ const BASE_ALIGN: u64 = 2 << 20;
+ /// reserve ([`State::whole`]) is not freed while the device is in use. A driver may hold a
+ /// submission made during a free for the rest of it:
+ /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
+-pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
++pub(crate) const IDLE_AGE_NANOS: u64 = 30_000_000_000;
+ 
+ /// The idle events: what the device keeps idle is passed over, and due, once this many of the
+ /// device's events ([`Pool::event`]) have come since it went idle, as well as the idle age. The
+@@ -82,7 +82,7 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
+ /// length about two frames after it gave the length back. Both bounds must pass, so every free of
+ /// this rule is one that the idle age alone also makes: a device fast enough to run more than
+ /// these events within the idle age frees nothing sooner than the idle age frees it.
+-pub(crate) const IDLE_EVENTS: u64 = 1024;
++pub(crate) const IDLE_EVENTS: u64 = 32768;
+ 
+ /// The quiet time, in nanoseconds of [`host_time`](crate::host_time): a second. Once the device
+ /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:
+@@ -99,7 +99,7 @@ pub(crate) const IDLE_EVENTS: u64 = 1024;
+ /// one with no block held, make their memory on their own thread. A further staging region goes
+ /// once no span of it has been live for this long, whether or not the device is in use
+ /// ([`crate::submit::Work::idle_region`]).
+-pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
++pub(crate) const QUIET_NANOS: u64 = 120_000_000_000;
+ 
+ /// The long bound: the bytes a class's idle long allocations, each made for a take longer than
+ /// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the
+@@ -107,7 +107,7 @@ pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
+ /// retired ([`Cause::OverBound`]), one a pass; the newest goes only as the rule frees any, so a
+ /// program that takes one long length again each frame keeps it whatever its length. 256 MiB,
+ /// sixteen units.
+-pub(crate) const IDLE_LONG_BYTES: u64 = 256 << 20;
++pub(crate) const IDLE_LONG_BYTES: u64 = 2048 << 20;
+ 
+ /// How soon the block-maker thread reads again a sparse bind that an imported block given back
+ /// waits for ([`bound`]): a bind completes with no retirement round to wake the thread where no
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bffb1de..1b8fb10 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4565,6 +4565,7 @@ fn viewed(emulation: FormatEmulation) -> bool {
+             | FormatEmulation::XChannel
+             | FormatEmulation::DepthInCombined
+             | FormatEmulation::StencilInCombined
++            | FormatEmulation::Decoded
+     )
+ }
+ 
+@@ -4862,7 +4863,12 @@ fn form(
+     } else {
+         vk::ImageAspectFlags::COLOR
+     };
+-    let unit = copy_unit(pf, format, metal_aspects, block.size, d.sample_count);
++    let mut unit = copy_unit(pf, format, metal_aspects, block.size, d.sample_count);
++    if mapping.emulation == FormatEmulation::Decoded {
++        if let Some(u) = &mut unit {
++            u.block = [1, 1];
++        }
++    }
+     let natural: vk::ComponentMapping = mapping.components.into();
+     let swizzled = !formats::swizzle_reads_unchanged(pf, d.swizzle);
+     // A colour render target has a sampled view where shaders read it or a draw may read it as an
+@@ -6739,9 +6745,22 @@ impl TextureInner {
+         len: u64,
+         bytes_per_row: u64,
+         bytes_per_image: u64,
++    ) -> Result<Option<Transfer>, Error> {
++        self.copy_with_mode(region, level, slice, len, bytes_per_row, bytes_per_image, false)
++    }
++
++    fn copy_with_mode(
++        &self,
++        region: Region,
++        level: u32,
++        slice: u32,
++        len: u64,
++        bytes_per_row: u64,
++        bytes_per_image: u64,
++        allow_private: bool,
+     ) -> Result<Option<Transfer>, Error> {
+         let d = &self.descriptor;
+-        if matches!(
++        if !allow_private && matches!(
+             d.storage_mode,
+             StorageMode::Private | StorageMode::Memoryless
+         ) {
+@@ -8040,9 +8059,78 @@ impl Texture {
+         bytes_per_image: u64,
+     ) -> Result<(), Error> {
+         crate::command::not_in_scheduled_handler()?;
++        if self.inner.emulation == FormatEmulation::Decoded {
++            if let Some(astc) = metal2vulkan::bind::AstcDecode::of(self.inner.descriptor.pixel_format) {
++                let [w, h, d] = region.size;
++                if w == 0 || h == 0 || d == 0 {
++                    return Ok(());
++                }
++                let [bw, bh] = astc.block_extent();
++                let across = w.div_ceil(bw) as usize;
++                let down = h.div_ceil(bh) as usize;
++                let depth = d as usize;
++                let row_bytes = across * (metal2vulkan::bind::AstcDecode::BLOCK_BYTES as usize);
++                let src_bpr = if bytes_per_row == 0 { row_bytes } else { bytes_per_row as usize };
++                let src_bpi = if bytes_per_image == 0 { src_bpr * down } else { bytes_per_image as usize };
++                let mut packed = vec![0u8; row_bytes * down * depth];
++                let max_len = bytes.len();
++                for z in 0..depth {
++                    for r in 0..down {
++                        let src_off = z * src_bpi + r * src_bpr;
++                        let dst_off = (z * down + r) * row_bytes;
++                        if src_off + row_bytes <= max_len {
++                            // SAFETY: bounds checked against bytes.len() and packed.len().
++                            unsafe { bytes.copy_to(src_off, packed.as_mut_ptr().add(dst_off), row_bytes) };
++                        }
++                    }
++                }
++                let texels = astc.form(metal2vulkan::bind::AstcTexels::Unorm8);
++                let bpp = astc.texel_bytes(texels) as u64;
++                let decoded = astc.decode(texels, &packed, region.size);
++                let dec_bpr = u64::from(w) * bpp;
++                let dec_bpi = dec_bpr * u64::from(h);
++                return self.replace_region_decoded(
++                    region,
++                    level,
++                    slice,
++                    HostBytes::from(decoded.as_slice()),
++                    dec_bpr,
++                    dec_bpi,
++                );
++            }
++        }
++        self.replace_region_decoded(region, level, slice, bytes, bytes_per_row, bytes_per_image)
++    }
++
++    pub(crate) fn format_emulation(&self) -> FormatEmulation {
++        self.inner.emulation
++    }
++
++    pub(crate) fn replace_region_decoded(
++        &self,
++        region: Region,
++        level: u32,
++        slice: u32,
++        bytes: HostBytes<'_>,
++        bytes_per_row: u64,
++        bytes_per_image: u64,
++    ) -> Result<(), Error> {
++        self.replace_region_decoded_mode(region, level, slice, bytes, bytes_per_row, bytes_per_image, false)
++    }
++
++    pub(crate) fn replace_region_decoded_mode(
++        &self,
++        region: Region,
++        level: u32,
++        slice: u32,
++        bytes: HostBytes<'_>,
++        bytes_per_row: u64,
++        bytes_per_image: u64,
++        allow_private: bool,
++    ) -> Result<(), Error> {
+         let inner = &self.inner;
+         let len = bytes.len() as u64;
+-        let Some(copy) = inner.copy(region, level, slice, len, bytes_per_row, bytes_per_image)?
++        let Some(copy) = inner.copy_with_mode(region, level, slice, len, bytes_per_row, bytes_per_image, allow_private)?
+         else {
+             return Ok(());
+         };
+-- 
+2.43.0
+

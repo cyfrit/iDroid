@@ -881,7 +881,6 @@ void visit_maps(uint64_t addr, Visit visit, bool need_name = true) {
   if (fd < 0) return;
   scan_maps_fd(fd, addr, visit, 0, need_name);
   close(fd);
-#endif
 }
 
 bool map_info(uint64_t addr, MapInfo* out) {
@@ -1600,7 +1599,9 @@ bool host_region(uint64_t at, Region* out) {
         snap.ghi = ghi;
         snap.single_probes = 1;
       }
-      if (snap.single_probes <= 4) {
+      // A short burst of Core Animation region lookups is much cheaper
+      // than formatting every VMA. Amortize a snapshot only for long walks.
+      if (snap.single_probes <= 256) {
         bool found = false, need_snapshot = false;
         const uint64_t start = at > glo ? at : glo;
         if (try_procmap_point(fd, start, glo, ghi, out, &found, &need_snapshot) && !need_snapshot) {
@@ -2417,7 +2418,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
           port_gone(static_cast<uint64_t>(idx));
         } else {
           discard_new_entry(idx);
-          arch::on_code_write(s.lo, s.hi - s.lo);
+          arch::on_code_write(addr, len);
         }
         return exec_denied(map_error) ? 2 : 1;
       }

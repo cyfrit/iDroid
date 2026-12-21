@@ -2,3 +2,8 @@
 /build/
 __pycache__/
 .DS_Store
+cpu/.zig-cache/
+cpu/zig-out/
+tools/idroid-aot/idroid-aot
+tools/sample_1000hz
+tools/multi_sampler

@@ -16,6 +16,7 @@ namespace idroid::avc {
 int create(unsigned, void*, void**) { return -12910; }
 int create_hevc(unsigned, void*, void**) { return -12910; }
 int mac_create_session(void*, void*, void*, void*, void*, void*, void*) { return -12910; }
+int register_ios_hevc(unsigned, void*, void*) { return -12908; }
 }  // namespace idroid::avc
 #else
 

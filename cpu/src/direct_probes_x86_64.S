@@ -304,5 +304,66 @@ idroid_jit_fault_epilogue:
     popq %r12
     ret
 
+#endif
+
+    .globl idroid_aot_enter
+idroid_aot_enter:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $8, %rsp
+    movq %rsp, (%rdx)
+    movq %rdx, %rbx
+    movq %rdi, %r12
+    movq %rsi, %rax
+    movq 0xf8(%r12), %rsi
+    movq 0x00(%r12), %rdx
+    movq 0x08(%r12), %rcx
+    movq 0x10(%r12), %r8
+    movq 0x18(%r12), %r9
+    leaq 128(%r12), %rdi
+    callq *%rax
+    movq %rdx, 0x00(%r12)
+    movq %rcx, 0xf8(%r12)
+    movq $0, (%rbx)
+    addq $8, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+
+    .globl idroid_aot_fault_recover
+idroid_aot_fault_recover:
+    movq %rax, %rsp
+    xorl %eax, %eax
+    addq $8, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+
+    .globl idroid_gc_aot_fault_recover
+idroid_gc_aot_fault_recover:
+    movq %rax, %rsp
+    xorl %eax, %eax
+    addq $8, %rsp
+    popq %rbx
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %rbp
+    popq %r12
+    ret
+
+#if !defined(_WIN32)
     .section .note.GNU-stack,"",@progbits
 #endif

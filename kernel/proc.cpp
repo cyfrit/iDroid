@@ -2886,8 +2886,7 @@ bool win_vfork_try_exit(trap::Ctx& c, int exit_code, trap::Sys* out) {
 // fork(): the child is a copy of this process (the host's fork) with only the calling
 // thread, as a new task with an empty port space that inherits the special ports.
 // Returns the child's pid and 0 to the parent, and (anything, 1) to the child.
-trap::Sys fork(trap::Ctx& c) {
-  (void)c;
+trap::Sys fork() {
   if (!may_fork()) return trap::Sys::fail(d::EPERM_);
   if (int err = start_reaper()) return trap::Sys::fail(err);
   if (guest_sigchld_autoreap()) reap_auto_reaped_children();
@@ -2977,7 +2976,6 @@ trap::Sys fork(trap::Ctx& c) {
   }
   trap::necp_reset(trap::NecpReset::Fork);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
-#endif
 }
 
 static void prepare_exec_replace() {

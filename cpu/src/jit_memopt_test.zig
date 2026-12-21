@@ -814,11 +814,13 @@ test "MemOpt Phase 2: ro_ranges routing, tiering threshold=2, and clean setEnabl
     try std.testing.expectEqual(@as(u32, 0), gc.snapshotStats().pages_used);
     try std.testing.expectEqual(@as(usize, 0), sc.pages.count());
 
-    // Visit 2 to ro_ranges PC: promotes into global_cache (NOT private shared_cache!).
-    regs.pc = guest_lo;
-    regs.x[0] = 20;
-    try std.testing.expectEqual(@as(u32, @intFromEnum(c_api.CExitKind.svc)), idroid_cpu_run(eng).kind);
-    try std.testing.expectEqual(@as(u64, 21), regs.x[0]);
+    // Visits up to default_global_tier_threshold: promotes into global_cache (NOT private shared_cache!).
+    for (1..global_cache.default_global_tier_threshold + 1) |_| {
+        regs.pc = guest_lo;
+        regs.x[0] = 20;
+        try std.testing.expectEqual(@as(u32, @intFromEnum(c_api.CExitKind.svc)), idroid_cpu_run(eng).kind);
+        try std.testing.expectEqual(@as(u64, 21), regs.x[0]);
+    }
     try std.testing.expectEqual(@as(u32, 1), gc.snapshotStats().pages_used);
     try std.testing.expectEqual(@as(usize, 0), sc.pages.count());
 
@@ -834,7 +836,7 @@ test "MemOpt Phase 2: ro_ranges routing, tiering threshold=2, and clean setEnabl
     g_tier_test_engine = eng;
     defer g_tier_test_engine = null;
 
-    for (0..2) |_| {
+    for (0..global_cache.default_global_tier_threshold + 1) |_| {
         regs.pc = guest_lo + 0x40;
         regs.x[0] = 0x1234;
         regs.x[1] = guest_lo + page_size * 2 + 0x10;

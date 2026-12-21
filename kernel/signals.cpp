@@ -1904,8 +1904,20 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     }
   }
 #endif
-  logf("ikernel: host fault signal %d rip %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
-       (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr), g_exe_path);
+  logf("ikernel: host fault signal %d rip %#llx addr %#llx rsp %#llx rbp %#llx rax %#llx r10 %#llx r12 %#llx (%s)",
+       sig, (unsigned long long)pc, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr),
+       (unsigned long long)uc->uc_mcontext.gregs[REG_RSP], (unsigned long long)uc->uc_mcontext.gregs[REG_RBP],
+       (unsigned long long)uc->uc_mcontext.gregs[REG_RAX], (unsigned long long)uc->uc_mcontext.gregs[REG_R10],
+       (unsigned long long)uc->uc_mcontext.gregs[REG_R12], g_exe_path);
+  {
+    const uint64_t sp = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RSP]);
+    if (sp && !(sp & 7)) {
+      const auto* w = reinterpret_cast<const uint64_t*>(sp);
+      logf("  stack: [0]=%#llx [1]=%#llx [2]=%#llx [3]=%#llx [4]=%#llx [5]=%#llx",
+           (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2],
+           (unsigned long long)w[3], (unsigned long long)w[4], (unsigned long long)w[5]);
+    }
+  }
   signal(sig, SIG_DFL);
   return;
 #else

@@ -21,7 +21,7 @@ const windows = builtin.os.tag == .windows;
 const linux = builtin.os.tag == .linux;
 
 pub const magic_value: u64 = 0x4944_524F_4944_474A; // "IDROIDGJ"
-pub const cache_version: u32 = 2;
+pub const cache_version: u32 = 16;
 pub const max_ro_ranges: usize = 64;
 
 pub const header_offset: usize = 0;

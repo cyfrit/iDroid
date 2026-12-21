@@ -7,6 +7,7 @@ const dispatch = @import("interpreter/dispatch.zig");
 const shared_cache = @import("interpreter/shared_cache.zig");
 const global_cache = @import("interpreter/global_cache.zig");
 const jit_stats = @import("interpreter/jit_stats.zig");
+const aot = @import("interpreter/aot.zig");
 const memory = @import("interpreter/memory.zig");
 const direct_mem = @import("direct_mem.zig");
 const counter = @import("host/counter.zig");
@@ -79,6 +80,8 @@ pub const EngineWrapper = struct {
     c_regs: CRegs = std.mem.zeroes(CRegs),
     mode: CMode = .jit,
     clock_bridge: ?ClockBridge = null,
+    svc_cb: ?*const fn (?*anyopaque, u64) callconv(.c) u32 = null,
+    svc_ctx: ?*anyopaque = null,
     machine: machine.Machine = .{},
 
     fn syncToMachine(self: *EngineWrapper) void {
@@ -159,8 +162,39 @@ export fn idroid_cpu_set_guest_range(engine_opt: ?*EngineWrapper, guest_lo: u64,
     }
 }
 
+fn inPlaceSvcTrampoline(wrapper_opaque: ?*anyopaque, expected_pc: u64) callconv(.c) u32 {
+    const self: *EngineWrapper = @ptrCast(@alignCast(wrapper_opaque orelse return 0));
+    const cb = self.svc_cb orelse return 0;
+    self.syncFromMachine();
+    const cont = cb(self.svc_ctx, expected_pc);
+    self.syncToMachine();
+    return cont;
+}
+
+export fn idroid_cpu_set_svc_callback(
+    engine_opt: ?*EngineWrapper,
+    cb: ?*const fn (?*anyopaque, u64) callconv(.c) u32,
+    ctx: ?*anyopaque,
+) callconv(.c) void {
+    const engine = engine_opt orelse return;
+    engine.svc_cb = cb;
+    engine.svc_ctx = ctx;
+    if (cb != null) {
+        engine.machine.in_place_svc_fn = &inPlaceSvcTrampoline;
+        engine.machine.in_place_svc_ctx = engine;
+    } else {
+        engine.machine.in_place_svc_fn = null;
+        engine.machine.in_place_svc_ctx = null;
+    }
+}
+
 export fn idroid_cpu_flush_local(engine_opt: ?*EngineWrapper) callconv(.c) void {
     const engine = engine_opt orelse return;
+    engine.machine.suspended_jit = false;
+    engine.machine.aot_return_pc = 0;
+    engine.machine.aot_depth = 0;
+    engine.machine.aot_recovery_rsp = 0;
+    engine.machine.in_shared_reader = false;
     if (engine.machine.direct_memory and engine.mode == .jit) {
         engine.machine.clearSharedThreadCaches();
         engine.machine.shared_gen = 0;
@@ -224,6 +258,7 @@ export fn idroid_cpu_global_cache_init(
     metal_flag: c_int,
     win_section_name: ?[*:0]const u8,
 ) callconv(.c) c_int {
+    _ = aot.global.loadFromEnv();
     const flags: u32 = @bitCast(@as(i32, @intCast(metal_flag)));
     return if (global_cache.global.init(lo_hi_pairs, range_count, flags, win_section_name)) 1 else 0;
 }
@@ -321,9 +356,12 @@ export fn idroid_cpu_handle_fault(
         if (out_recovery_rip) |p| p.* = probes.cas128_recover;
         return true;
     }
-    // 2. JIT-compiled direct load/store site (check global shared cache FIRST, then process-private cache)
+    // 2. LLVM-18 AOT or JIT-compiled direct load/store site
     const engine = engine_opt orelse return false;
     const m = &engine.machine;
+    if (aot.global.handleFault(m, rip, host_fault_addr, is_write, out_recovery_rip, out_recovery_rax)) {
+        return true;
+    }
     const site = (if (m.direct_memory and engine.mode == .jit)
         global_cache.global.findFaultSite(@intCast(rip)) orelse shared_cache.global.findFaultSite(@intCast(rip))
     else
@@ -345,6 +383,7 @@ export fn idroid_cpu_handle_fault(
 
 pub const shared_cache_mod = shared_cache;
 pub const global_cache_mod = global_cache;
+pub const aot_mod = aot;
 pub const dispatch_mod = dispatch;
 pub const direct_mem_mod = direct_mem;
 

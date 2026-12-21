@@ -537,7 +537,7 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     // source's mode whatever the umask, so it is set, not compared with what was asked for.
     d::set_guest_mode(dst, -1, guest.st_mode & 07777, false);
     uint32_t fl = d::get_guest_flags(src, -1, false);
-    if (d::g_macos_ssv) fl &= ~d::UF_TRACKED_;  // A copy has no claim on the source's versions.
+    fl &= ~d::UF_TRACKED_;  // A copy has no claim on the source's versions.
     if (fl) d::set_guest_flags(dst, -1, fl, false);
   }
   if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
@@ -578,13 +578,45 @@ struct InoCacheStripe {
   uint8_t pad[60];
 };
 struct PrebootIndex;
+// The backing Linux filesystem exposes timestamps and sizes, but no APFS
+// write generation. Count observed data revisions under the shared stripe
+// lock. Querying a generation must never change the file's ctime.
+struct DataRevision {
+  uint64_t ino, dev;
+  int64_t sec, size;
+  uint32_t nsec, generation;
+};
 struct InoCache {
+  std::atomic<bool> observing_writes;
+  DataRevision revisions[32768];
   InoCacheStripe stripes[kInoCacheStripes];
   InoCacheSlot slots[kInoCacheSize];
   shm::Lock preboot_lock;
   std::atomic<PrebootIndex*> preboot;
 };
 InoCache* g_ino_cache = nullptr;
+
+uint32_t write_generation(const struct stat& st, bool wrote = false) {
+  const uint64_t sec = static_cast<uint64_t>(st.st_mtim.tv_sec);
+  const uint32_t ns = static_cast<uint32_t>(st.st_mtim.tv_nsec);
+  const auto initial = static_cast<uint32_t>((sec * 1000000000ull + ns) ^
+                       (st.st_ino * 0x9e3779b9u) ^ st.st_size) | 1u;
+  if (!g_ino_cache) return initial;
+  if (!wrote) g_ino_cache->observing_writes.store(true, std::memory_order_release);
+  const size_t i = (st.st_ino ^ (st.st_dev * 0x9e3779b97f4a7c15ull)) % std::size(g_ino_cache->revisions);
+  shm::Hold hold(g_ino_cache->stripes[i % kInoCacheStripes].lock);
+  auto& r = g_ino_cache->revisions[i];
+  if (r.ino != st.st_ino || r.dev != st.st_dev || !r.generation) {
+    if (wrote) return 0; // Do not evict a tracked file for an unrelated write.
+    r = {st.st_ino, st.st_dev, st.st_mtim.tv_sec, st.st_size, ns, initial};
+  } else if (wrote || r.sec != st.st_mtim.tv_sec || r.nsec != ns || r.size != st.st_size) {
+    r.sec = st.st_mtim.tv_sec;
+    r.nsec = ns;
+    r.size = st.st_size;
+    if (++r.generation == 0) ++r.generation;
+  }
+  return r.generation;
+}
 
 // Serialize read-modify-write operations on one inode across processes:
 // lowering the creation time must keep the earliest time, and a flag
@@ -688,7 +720,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     int fd = -1;
     ~Pin() { if (fd >= 0) close(fd); }
   } pin;
-  const char* locked_path = fd < 0 && d::g_macos_ssv && (common & 0x100000) ? host_path : nullptr;
+  const char* locked_path = fd < 0 && (common & 0x100000) ? host_path : nullptr;
   AttrHold order(locked_path, locked_path);
   if (locked_path) {
     pin.fd = open(host_path, O_PATH | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0));
@@ -765,12 +797,14 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
   uint32_t flags = 0, document = 0;
-  if (d::g_macos_ssv && (rc & 0x100000)) {
+  if (rc & 0x100000) {
     AttrHold hold(st);
     if (int e = document_flags(fd, &flags, &document)) return Sys::fail(e);
   } else if (rc & 0x40000) {
     flags = d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow);
   }
+  const bool data_volume = !strcmp(mnt.on, "/private/var") && !d::g_macos_ssv;
+  const uint32_t generation = (data_volume && use_fork && (rc & 0x80000)) ? write_generation(st) : 0;
   // Translate the root ID only after taking locks on the real inode.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
   if (vol_root)
@@ -828,7 +862,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
       case 0x40000: o.put32(flags); break;
-      case 0x80000: o.put32(0); break;
+      case 0x80000: o.put32(generation); break;
       case 0x100000: o.put32(document); break;
       case 0x200000: o.put32(7); break;  // user access: R|W|X
       case 0x400000: o.ref("", 0); break;
@@ -890,6 +924,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           const bool path_from_id = !d::g_macos_ssv || !strcmp(mnt.on, kMacPreboot);
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 |
                                     0x2000 | (path_from_id ? 0x4000u : 0u) | 0x10000 | 0x20000 |
+                                    (data_volume ? 0x180000u : 0u) |  // document ID and write generation
                                     // VOL_CAP_FMT_CLONE_MAPPING (Darwin <sys/attr.h>)
                                     0x04000000u |
                                     (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
@@ -901,7 +936,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           break;
         }
         case 0x40000: { uint8_t u[16] = {static_cast<uint8_t>(mnt.fsid)}; o.put(u, 16); break; }
-        case 0x80000: o.put32(0); break;                 // MOUNTEXTFLAGS
+        case 0x80000: o.put32(generation); break;                 // MOUNTEXTFLAGS
         case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
         case 0x200000: o.put32(0); break;                // FSSUBTYPE
         case 0x400000: o.put32(0); break;                // OWNER: root
@@ -1103,7 +1138,7 @@ __attribute__((noinline)) int clone_tree(char (&src)[path::kMax], char (&dst)[pa
 // Finish interrupted saves first while the original name is still visible
 // through /proc/self/fd, including when another process keeps the file open.
 Sys unlink_file(const char* name) {
-  if (!d::g_macos_ssv) return host(path::unlink_file(name));
+  if (!d::g_macos_ssv && volume_dev(name) != 0x1000002) return host(path::unlink_file(name));
   AttrHold order(name, name);
   int fd = open(name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return Sys::fail(d::err(errno));
@@ -1127,7 +1162,7 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
     return host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
   };
   const bool swap = flags & 2u;  // RENAME_EXCHANGE
-  if (!d::g_macos_ssv) return perform();
+  if (!d::g_macos_ssv && volume_dev(from) != 0x1000002) return perform();
   // A second save to the same name must pin the new target, not the
   // previous one. The inode locks alone cannot serialize that lookup.
   AttrHold order(from, to);
@@ -1448,6 +1483,14 @@ Sys quarantine_file(uint32_t call, uint64_t arg) {
   Sys r = quarantine_attr(held, write, args);
   close(held);
   return r;
+}
+
+uint32_t file_generation(const struct stat& st) { return write_generation(st); }
+
+void note_file_write(int fd) {
+  if (!g_ino_cache || !g_ino_cache->observing_writes.load(std::memory_order_acquire)) return;
+  struct stat st{};
+  if (!fstat(fd, &st) && S_ISREG(st.st_mode)) write_generation(st, true);
 }
 
 void init_ino_cache() {

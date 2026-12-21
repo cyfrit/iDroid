@@ -10,6 +10,9 @@
 #include <string_view>
 #include <sys/file.h>
 #include <sys/syscall.h>
+#if defined(__linux__) && defined(SYS_openat2) && __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#endif
 #include <sys/xattr.h>
 #include <cstdlib>
 
@@ -322,7 +325,35 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 }
 
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
-                 bool* have_st, const char* base) {
+                 bool* have_st, const char* base, bool* missing) {
+  if (missing) *missing = false;
+#if defined(__linux__) && defined(SYS_openat2) && defined(RESOLVE_CACHED)
+  // Let the VFS validate the complete prefix and its negative dentry in
+  // one walk. A writable root must see renames and symlink changes immediately.
+  // Leave link expansion, non-canonical paths and special devices to the walker.
+  if (guest && follow_last && st_out && have_st && guest[0] == '/' &&
+      !darwin::g_macos_ssv && strncmp(guest, "/dev", 4) && !strstr(guest, "/.") &&
+      !strstr(guest, "//")) {
+    const size_t n = strlen(guest);
+    if (n > 1 && guest[n-1] != '/' && n + g_root_len < kMax) {
+      memcpy(host_out, g_root, g_root_len);
+      memcpy(host_out + g_root_len, guest, n + 1);
+      struct open_how how{};
+      how.flags = O_PATH | O_CLOEXEC;
+      how.resolve = RESOLVE_NO_SYMLINKS | RESOLVE_CACHED;
+      int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, host_out, &how, sizeof(how)));
+      if (fd >= 0) {
+        *have_st = fstat(fd, st_out) == 0;
+        close(fd);
+        if (*have_st) return 0;
+      } else if (errno == ENOENT) {
+        *have_st = false;
+        if (missing) *missing = true;
+        return 0;
+      }
+    }
+  }
+#endif
   return resolve_impl(guest, follow_last, host_out, nullptr, base, false, st_out, have_st);
 }
 

@@ -864,7 +864,8 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 #else
-void patch_shared_cache_fast_svc() {}
+void patch_shared_cache_fast_svc(const std::vector<vm::Range>&) {}
+void patch_tsd_reads(int, const std::vector<vm::Range>&) {}
 #endif  // __aarch64__
 
 

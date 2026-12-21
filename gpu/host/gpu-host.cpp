@@ -101,6 +101,9 @@
 #include "control_wait.hpp"
 #include "display_events.hpp"
 #include "display_out.hpp"
+#ifdef IDROID_HEVC_STREAM
+#include "hevc_stream.hpp"
+#endif
 #include "frame_hint.hpp"
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
@@ -412,7 +415,14 @@ class Host {
   // Sets how long a present waits for its picture before the frame is left to the caller.
   void set_present_drawn_ms(int ms) { present_drawn_ms_ = ms; }
 
-  bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
+  bool start(DisplayOut* display, uint64_t surface_ram_bytes
+#ifdef IDROID_HEVC_STREAM
+             , HevcStream* hevc_stream = nullptr, uint32_t mode_w = 0, uint32_t mode_h = 0
+#endif
+  ) {
+#ifdef IDROID_HEVC_STREAM
+    hevc_stream_ = (!display) ? hevc_stream : nullptr;
+#endif
     display_out_ = display;
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
@@ -452,6 +462,14 @@ class Host {
       rvg_android_set_native_window(display->window());
       config.window = &window;
     }
+#ifdef IDROID_HEVC_STREAM
+    else if (hevc_stream_) {
+      // Headless display: answers PRESENT_SURFACE immediately at show instead of
+      // stalling on a fallback 60 Hz desktop window refresh grid.
+      config.headless_mode_width = static_cast<uint16_t>(mode_w ? mode_w : 1170);
+      config.headless_mode_height = static_cast<uint16_t>(mode_h ? mode_h : 2532);
+    }
+#endif
     if (ram_size_) config.memory_map = &ram_map;
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
     if (status != RVG_OK || !device_) {
@@ -513,6 +531,12 @@ class Host {
     perf_.init();
     peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); });
     service_ = std::thread([this] { service_loop(); });
+#ifdef IDROID_HEVC_STREAM
+    if (hevc_stream_) {
+      hevc_stream_->set_on_client_join([this] { wake_hevc(); });
+      hevc_thread_ = std::thread([this] { hevc_loop(); });
+    }
+#endif
     if (shared_pipelines_ && (taken_ & RGFX_FEATURE_PIPELINE_ANSWERS))
       seed_shared_pipelines();
     RgfxDeviceInfo info;
@@ -3636,18 +3660,22 @@ class Host {
                   uint64_t epoch, uint32_t swap, uint64_t not_before_ns, FrameTrace* frame = nullptr,
                   int render_ms = 0, const RgfxPresentSurfaceWait* signal = nullptr) {
     *copied = 0;
+#ifdef IDROID_HEVC_STREAM
+    if (!display_out_ && !hevc_stream_) return kIOReturnUnsupported;
+#else
     if (!display_out_) return kIOReturnUnsupported;
+#endif
     if (surface == 0) {
       // A replacement connection may hide while an older swap waits on its producer.
       std::lock_guard<std::mutex> hold(present_lock_);
       PresentStage stage(frame);
       stage.locked();
       hide_epoch_.fetch_add(1, std::memory_order_relaxed);
-      display_out_->hide();
+      if (display_out_) display_out_->hide();
       if (shown_surface_) stage.posted(post_present(0));
       return kIOReturnSuccess;
     }
-    if (!display_out_->showing()) {
+    if (display_out_ && !display_out_->showing()) {
       // Pace swaps only when the app reported no visible display surface, waking on resume or fallback.
       present_none("the app shows nothing", 0, frame);
       if (!display_out_->wait_until_showing(std::chrono::milliseconds(kHiddenPresentWaitMs)))
@@ -3656,7 +3684,7 @@ class Host {
       since_ns = 0;
     }
     // Follow the physical display's live period when thermal or power caps slow it below the guest rate.
-    if (period_ns) {
+    if (period_ns && display_out_) {
       const int64_t clamped = display_clamp_period_ns(static_cast<int64_t>(period_ns),
                                                       display_out_->display_period_ns());
       if (clamped > 0) period_ns = static_cast<uint64_t>(clamped);
@@ -3668,7 +3696,7 @@ class Host {
       return kIOReturnUnsupported;
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
-    display_out_->note_presented(swap, not_before_ns);
+    if (display_out_) display_out_->note_presented(swap, not_before_ns);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     const int drawn_ms = present_drawn_ms_ + render_ms;
@@ -3681,14 +3709,14 @@ class Host {
     }
     copies_.erase(pending);
     if (state == CopyState::kRefused) {
-      display_out_->forget_presented(swap);
+      if (display_out_) display_out_->forget_presented(swap);
       return kIOReturnUnsupported;
     }
     const bool drawn = state == CopyState::kDrawn;
     if (drawn) {
       // No image queued from now on is an earlier present's: the display tells the frames'
       // swaps by that.
-      display_out_->note_drawn(swap);
+      if (display_out_) display_out_->note_drawn(swap);
       *copied = 1;
     } else {
       // Its picture may be drawn yet, after the next present is posted: the display then cannot
@@ -3777,6 +3805,15 @@ class Host {
     if (it == presents_.end()) return false;
     if (status == RGFX_STATUS_OK) {
       refused_surface_ = 0;
+#ifdef IDROID_HEVC_STREAM
+      if (hevc_stream_) {
+        if (auto pending = copies_.find(seqno); pending != copies_.end()) {
+          pending->second = CopyState::kDrawn;
+          copy_changed_.notify_all();
+        }
+        wake_hevc();
+      }
+#endif
     } else {
       // A refused replacement leaves the previous surface on the display.
       if (seqno == shown_seqno_) shown_block_ = 0;
@@ -3919,7 +3956,44 @@ class Host {
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
 
-  DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
+#ifdef IDROID_HEVC_STREAM
+  void wake_hevc() {
+    {
+      std::lock_guard<std::mutex> g(hevc_mu_);
+      ++hevc_pending_;
+    }
+    hevc_cv_.notify_one();
+  }
+
+  void hevc_loop() {
+    pthread_setname_np(pthread_self(), "gpu-hevc");
+    uint64_t seen = 0;
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(hevc_mu_);
+        hevc_cv_.wait(lk, [&] { return hevc_pending_ != seen; });
+        seen = hevc_pending_;
+      }
+      if (!device_ || !hevc_stream_) continue;
+      if (!hevc_stream_->has_clients()) continue;
+      RvgDisplayDmaBuf db = {};
+      const uint64_t t0 = record_now_ns();
+      const RvgStatus st =
+          rvg_graphics_device_draw_display_dmabuf(device_, hevc_stream_->known_generation(), &db);
+      const double draw_ms = static_cast<double>(record_now_ns() - t0) * 1e-6;
+      if (st == RVG_OK && db.has_frame) {
+        hevc_stream_->encode_dmabuf(db, draw_ms);
+      }
+    }
+  }
+
+  HevcStream* hevc_stream_ = nullptr;
+  std::mutex hevc_mu_;
+  std::condition_variable hevc_cv_;
+  uint64_t hevc_pending_ = 0;
+  std::thread hevc_thread_;
+#endif
+    DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr uint64_t kSwapWaitMaxMs = 60000;  // the most of a swap's wait a present adds to it
   static constexpr int kHiddenPresentWaitMs = 500;  // paces backgrounded-app presents to ~2 Hz while keeping panel-link fallback alive
@@ -4073,6 +4147,8 @@ int main(int argc, char** argv) {
   bool adapt = false;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
+  const char* hevc_sock = nullptr;
+  uint32_t hevc_qp = 22;
   int present_wait_ms = 0;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
@@ -4114,6 +4190,10 @@ int main(int argc, char** argv) {
       }
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
+    } else if (!strcmp(argv[arg], "--stream-hevc") && arg + 1 < argc) {
+      hevc_sock = argv[++arg];
+    } else if (!strcmp(argv[arg], "--hevc-qp") && arg + 1 < argc) {
+      hevc_qp = static_cast<uint32_t>(strtoul(argv[++arg], nullptr, 0));
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
       g_frame_hint = false;
     } else {
@@ -4194,7 +4274,15 @@ int main(int argc, char** argv) {
   static DisplayOut display(say);
   host.set_present_drawn_ms(present_wait_ms);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
+#ifdef IDROID_HEVC_STREAM
+  static HevcStream hevc_stream(say);
+  bool hevc_ok = false;
+  if (hevc_sock) hevc_ok = hevc_stream.start(hevc_sock, hevc_qp);
+  if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20,
+                  hevc_ok ? &hevc_stream : nullptr, mode_width, mode_height)) return 1;
+#else
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
+#endif
   started.store(true);
   std::thread([dump_set] {
     for (int sig;;)

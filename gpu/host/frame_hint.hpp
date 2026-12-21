@@ -92,10 +92,9 @@ class FrameHint {
  public:
   enum class ThreadKind { kWindow, kFrame, kVgpu, kHost, kLibrary };
   explicit FrameHint(void (*say)(const char* fmt, ...)) { (void)say; }
-  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true) {
-    (void)actual_ns;
-    (void)period_ns;
-    (void)drawn;
+  void add_guest(int32_t, bool) {}
+  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true, bool = false) {
+    (void)actual_ns; (void)period_ns; (void)drawn;
   }
 };
 

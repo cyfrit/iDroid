@@ -7,6 +7,7 @@ const Machine = machine.Machine;
 const dispatch = @import("../dispatch.zig");
 const shared_cache = @import("../shared_cache.zig");
 const global_cache = @import("../global_cache.zig");
+const aot = @import("../aot.zig");
 const jit_stats = @import("../jit_stats.zig");
 const dataflow = @import("dataflow.zig");
 const memory = @import("../memory.zig");
@@ -529,6 +530,7 @@ fn emitDirectSlotChain(e: *Encoder, slot_addr: usize, arena_base: usize, body: u
 /// (and out-of-range targets when `pic_required`) load from the 2048-entry
 /// thread-local `recent` cache (100% position-independent).
 fn chainDirect(e: *Encoder, compile_target: CompileTarget, body: usize, target: u64, arena_base: usize, pic_required: bool) void {
+    if (!windows and aot.global.lookup(target) != null) return;
     const shared_mode = compile_target.isShared();
     const page_base = compile_target.pageBase();
     const page_blocks = compile_target.pageBlocks();
@@ -665,6 +667,11 @@ fn emitRasPush(e: *Encoder, ret_pc: u64, ret_slot_ptr: usize, arena_base: usize,
 /// On mismatch or untranslated target, falls through to `chainSharedIndirect`.
 fn chainSharedReturn(e: *Encoder, body: usize) void {
     comptime std.debug.assert(machine.ras_size == 8 and @sizeOf(machine.RasEntry) == 32);
+    const resume_aot: ?usize = if (!windows) blk: {
+        e.bytes(&.{ 0x49, 0x3b, 0x84, 0x24 }); // cmp rax, [r12 + aot_return_pc]
+        e.dword(@intCast(@offsetOf(Machine, "aot_return_pc")));
+        break :blk e.jump(4); // je -> exit to runSubcall
+    } else null;
     const ras_top_off: usize = @offsetOf(Machine, "ras_top");
     const ras_off: u32 = @intCast(@offsetOf(Machine, "ras"));
     e.load(.rcx, ras_top_off, false); // mov ecx, [r12 + ras_top]
@@ -691,6 +698,7 @@ fn chainSharedReturn(e: *Encoder, body: usize) void {
     e.patch(mismatch, e.len);
     e.patch(null_slot, e.len);
     e.patch(untranslated, e.len);
+    if (resume_aot) |pos| e.patch(pos, e.len);
 }
 
 /// Thread-safe, 100% position-independent native indirect branch chaining: checks
@@ -698,6 +706,11 @@ fn chainSharedReturn(e: *Encoder, body: usize) void {
 /// shared state. Handles RET, BLR (objc_msgSend/PLT), and BR.
 fn chainSharedIndirect(e: *Encoder, body: usize) void {
     comptime std.debug.assert(@sizeOf(dispatch.RecentEntry) == 32);
+    const resume_aot: ?usize = if (!windows) blk: {
+        e.bytes(&.{ 0x49, 0x3b, 0x84, 0x24 }); // cmp rax, [r12 + aot_return_pc]
+        e.dword(@intCast(@offsetOf(Machine, "aot_return_pc")));
+        break :blk e.jump(4); // je -> exit to runSubcall
+    } else null;
     const recent_offset: u32 = @intCast(@offsetOf(Machine, "code") + @offsetOf(dispatch.CodeCache, "recent"));
     e.rr(0x89, .rcx, .rax, true);
     // dispatch.recentIndex, with the 32-byte stride folded into the shift.
@@ -725,6 +738,7 @@ fn chainSharedIndirect(e: *Encoder, body: usize) void {
     e.patch(mismatch, e.len);
     e.patch(missing, e.len);
     e.patch(untranslated, e.len);
+    if (resume_aot) |pos| e.patch(pos, e.len);
 }
 
 /// Capacity affects only lookup policy. Decode/execute (including all PAC

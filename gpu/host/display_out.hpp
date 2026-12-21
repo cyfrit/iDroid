@@ -17,20 +17,37 @@
 #include <cstdint>
 #include <string>
 
+#include <chrono>
+static inline int64_t display_clamp_period_ns(int64_t req, int64_t disp) {
+  return (disp > 0 && disp > req) ? disp : req;
+}
+
 class DisplayOut {
  public:
+  struct Shown {
+    uint32_t swap = 0;
+    uint64_t shown_ns = 0;
+    uint64_t glass_ns = 0;
+    uint64_t deadline_ns = 0;
+    uint64_t presented_ns = 0;
+    int64_t lead_ns = 0;
+    uint64_t budget = 0;
+    uint64_t delivery = 0;
+  };
   explicit DisplayOut(void (*say)(const char* fmt, ...)) { (void)say; }
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
-    (void)width;
-    (void)height;
-    (void)relay;
-    return false;
+    (void)width; (void)height; (void)relay; return false;
   }
   void* window() const { return nullptr; }
   uint32_t width() const { return 0; }
   uint32_t height() const { return 0; }
   bool showing() { return false; }
-  void note_presented() {}
+  bool wait_until_showing(std::chrono::milliseconds) { return false; }
+  int64_t display_period_ns() const { return 0; }
+  void note_presented(uint32_t = 0, uint64_t = 0) {}
+  void forget_presented(uint32_t = 0) {}
+  void note_drawn(uint32_t = 0) {}
+  int take_shown(Shown*, int, uint64_t = 0, unsigned = 0) { return 0; }
   void hide() {}
 };
 

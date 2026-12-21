@@ -140,7 +140,7 @@ int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool 
 // The same for both ends of a rename, 0 where the source is missing (the rename says so).
 int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, uint32_t egid);
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
-// On macOS, tracking a document assigns it an ID unless a safe save supplies
+// Tracking a document assigns it an ID unless a safe save supplies
 // the existing one. UF_TRACKED and ATTR_CMN_DOCUMENT_ID: Darwin sys/stat.h, sys/attr.h.
 inline constexpr uint32_t UF_TRACKED_ = 0x40;
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);

@@ -90,6 +90,8 @@ void idroid_cpu_request_pause(IdroidCpuEngine* engine);
 void idroid_cpu_set_guest_range(IdroidCpuEngine* engine, uint64_t guest_lo, uint64_t guest_hi);
 
 // Clear per-engine decoded/translated caches immediately.
+typedef uint32_t (*IdroidCpuSvcFn)(void* ctx, uint64_t expected_pc);
+void idroid_cpu_set_svc_callback(IdroidCpuEngine* engine, IdroidCpuSvcFn fn, void* ctx);
 void idroid_cpu_flush_local(IdroidCpuEngine* engine);
 // Drop decoded/translated caches and release physical backing pages to host OS (idle worker park).
 void idroid_cpu_shrink_local(IdroidCpuEngine* engine);

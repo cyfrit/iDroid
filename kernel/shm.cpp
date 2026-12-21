@@ -19,6 +19,7 @@
 
 #include "commpage.h"
 #include "log.h"
+#include "pal/pal.h"
 
 namespace idroid::shm {
 namespace {
@@ -166,7 +167,11 @@ bool leave_outer_lock() {
 
 inline uint64_t ticks() {
   uint64_t t;
+  #if defined(__aarch64__)
   asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+#else
+  t = pal::monotonic_raw_ns();
+#endif
   return t;
 }
 inline uint64_t tick_rate() { return commpage::host_frequency(); }
@@ -211,7 +216,7 @@ void Lock::lock() {
       }();
       uint64_t t0 = ticks();
       do {
-        asm volatile("yield");
+        pal::cpu_relax();
         v = s_.load(std::memory_order_relaxed);
       } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
       continue;
@@ -498,5 +503,8 @@ void free(void* p) {
     g_hdr->free_large = b;
   }
 }
+
+void* get_root(Root) { return nullptr; }
+void set_root(Root, void*) {}
 
 }  // namespace idroid::shm

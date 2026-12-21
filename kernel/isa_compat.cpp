@@ -5,6 +5,7 @@
 #if !defined(__aarch64__)
 namespace idroid::isa_compat {
 void init() {}
+void set_soft_pacga(bool) {}
 bool emulates_address_pac() { return false; }
 bool emulates_generic_pac() { return false; }
 const uint64_t* generic_key() {

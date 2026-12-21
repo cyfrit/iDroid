@@ -7,9 +7,9 @@ const direct_mem = @import("../direct_mem.zig");
 const counter = @import("../host/counter.zig");
 
 /// A pointer-authentication key; `lo` holds bits 63:0, `hi` bits 127:64.
-pub const Key = struct { lo: u64 = 0, hi: u64 = 0 };
+pub const Key = extern struct { lo: u64 = 0, hi: u64 = 0 };
 
-pub const Keys = struct {
+pub const Keys = extern struct {
     ia: Key = .{},
     ib: Key = .{},
     da: Key = .{},
@@ -19,17 +19,32 @@ pub const Keys = struct {
 
 /// Everything guest code can observe. Saved and restored as one value; it is
 /// also the engine's `Context` type.
-pub const Registers = struct {
-    x: [31]u64 = @splat(0),
+/// The prefix (offsets 0x000..0x36F) matches `tools/idroid-aot/aot_format.h`
+/// `AotState` byte-for-byte for ZERO-COPY LLVM-18 AOT execution!
+pub const Registers = extern struct {
+    x: [31]u64 align(16) = @splat(0),
     sp: u64 = 0,
     pc: u64 = 0,
     /// PSTATE.{N,Z,C,V} in bits 31:28; all other bits are zero.
     nzcv: u32 = 0,
-    v: [32]u128 = @splat(0),
-    fpcr: u32 = 0,
-    fpsr: u32 = 0,
+    aot_budget: i32 = 0,
+    v: [32]u128 align(16) = @splat(0),
     tpidr_el0: u64 = 0,
     tpidrro_el0: u64 = 0,
+    // Runtime PIC callbacks & AOT table pointers (populated lazily once per Machine)
+    aot_fn_call_fallback: u64 = 0,
+    aot_fn_step_one: u64 = 0,
+    aot_fn_hle_dispatch: u64 = 0,
+    aot_machine_ptr: u64 = 0,
+    aot_hash_ptr: u64 = 0,
+    aot_hash_mask: u64 = 0,
+    aot_code_base: u64 = 0,
+    aot_hash_shift: u32 = 0,
+    aot_pku_jit_pkru: u32 = 0,
+    aot_stats_calls: u64 = 0,
+    aot_l1_ptr: u64 = 0,
+    fpcr: u32 = 0,
+    fpsr: u32 = 0,
     keys: Keys = .{},
     /// PSTATE.PACM enables the second modifier of legacy fixed-register PAC forms.
     pacm: bool = false,
@@ -42,7 +57,7 @@ pub const Registers = struct {
     /// RGSR_EL1.SEED for IRG; EL0 sees GCR_EL1.Exclude=0 and RRND=0.
     rgsr_seed: u16 = 1,
     /// RGSR_EL1.TAG retained by the architectural deterministic tag generator.
-    rgsr_tag: u4 = 0,
+    rgsr_tag: u8 = 0,
 };
 
 /// Local exclusive monitor for LDXR/STXR families. `value` is the data
@@ -100,6 +115,15 @@ comptime {
     std.debug.assert(@offsetOf(RasEntry, "arena_base") == 16);
 }
 
+pub const aot_l1_size: usize = 8192;
+pub const aot_objc_ic_size: usize = 2048;
+pub const AotL1Entry = extern struct { guest_pc: u64 = 1, host_fn: u64 = 0 };
+pub const ObjcIcEntry = extern struct { cls: u64 = 1, sel: u64 = 0, cache_word: u64 = 0, host_fn: u64 = 0 };
+pub const AotThreadCache = extern struct {
+    l1: [aot_l1_size]AotL1Entry = @splat(.{}),
+    objc_ic: [aot_objc_ic_size]ObjcIcEntry = @splat(.{}),
+};
+
 pub const Machine = struct {
     regs: Registers = .{},
     clock: counter.Clock = .{},
@@ -143,6 +167,21 @@ pub const Machine = struct {
     /// Exact-match ComputePAC results for the current keys, keyed on the
     /// complete input (data, modifier, key); cleared with `pac_whitening`.
     /// Kept after the hot dispatch and TLB state.
+    hle_dispatch: usize align(16) = 0,
+    pku_shield: bool = false,
+    pku_jit_pkru: u32 = 0,
+    force_interpret_one: bool = false,
+    host_rsp: u64 = 0,
+    aot_depth: u32 = 0,
+    /// Guest return address of the innermost AOT -> JIT fallback.
+    aot_return_pc: u64 = 0,
+    aot_recovery_rsp: u64 = 0,
+    in_shared_reader: bool = false,
+    // An AOT callback must not retire an arena with a pending native return.
+    suspended_jit: bool = false,
+    in_place_svc_fn: ?*const fn (?*anyopaque, u64) callconv(.c) u32 = null,
+    in_place_svc_ctx: ?*anyopaque = null,
+    aot_cache: AotThreadCache = .{},
     pac_cache: PacCache = .{},
 
     pub fn clearSharedThreadCaches(m: *Machine) void {
@@ -254,3 +293,15 @@ pub const Flags = packed struct(u4) {
         return @as(u32, @as(u4, @bitCast(f))) << 28;
     }
 };
+
+pub inline fn writePkru(pkru: u32) void {
+    if (comptime @import("builtin").cpu.arch == .x86_64) {
+        asm volatile ("wrpkru"
+            :
+            : [_] "{eax}" (pkru),
+              [_] "{ecx}" (@as(u32, 0)),
+              [_] "{edx}" (@as(u32, 0)),
+            : .{ .memory = true }
+        );
+    }
+}

@@ -424,6 +424,30 @@ int main(int argc, char** argv) {
   const bool wait_battery = battery_socket && hostlink::serve_battery(battery_socket);
   if (wait_battery) battery::enable();
   const bool wait_wifi = wifi_socket && hostlink::serve_wifi(wifi_socket);
+#if defined(__linux__) && !defined(__ANDROID__)
+  // Standalone Linux host: publish a full AC-powered battery and connected Wi-Fi
+  // state when no external --battery-socket / --wifi-socket provider is attached.
+  if (!battery_socket) {
+    battery::enable();
+    battery::report(battery::Report{100, battery::kStatusFull, 1, 1, 250, 4200, 0, 3279, 1});
+  }
+  if (!wifi_socket && !identity::mac()) {
+    wifi::enable();
+    wifi::Report wr{};
+    wr.powered = 1;
+    wr.associated = 1;
+    wr.rssi = -45;
+    wr.frequency = 5180;
+    wr.link_speed = 866;
+    static constexpr char kSsid[] = "iDroid";
+    wr.ssid_len = sizeof(kSsid) - 1;
+    memcpy(wr.ssid, kSsid, wr.ssid_len);
+    static constexpr uint8_t kBssid[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02};
+    memcpy(wr.bssid, kBssid, sizeof(kBssid));
+    wr.security = wifi::kSecWpa2Psk;
+    wifi::report(wr);
+  }
+#endif
   if (torch_socket) hostlink::serve_torch(torch_socket);
   iokit::init();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1

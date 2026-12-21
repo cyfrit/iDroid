@@ -825,6 +825,14 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
 Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
+  {
+    constexpr const char kReimsSuffix[] = "/reims-graphics.bundle/reims-graphics";
+    constexpr size_t kSLen = sizeof(kReimsSuffix) - 1;
+    size_t glen = strlen(gpth);
+    if (glen >= kSLen && memcmp(gpth + glen - kSLen, kReimsSuffix, kSLen) == 0) {
+      vm::set_next_alloc_hint(vm::kReimsFixedBase, 0x290000ull);
+    }
+  }
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
@@ -2697,7 +2705,11 @@ static bool is_loopback_darwin_addr(uint64_t addr, uint64_t len) {
 // estimated from byte lengths using a 1460-byte MSS; loopback transfers are charged
 // to lo0 rather than en0.
 static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, uint64_t darwin_peer_len = 0) {
-  if (result.err || !result.v0 || !identity::mac()) return result;
+  if (result.err || !result.v0) return result;
+  if (!identity::mac()) {
+    if (write) note_file_write(fd);
+    return result;
+  }
   struct stat st{};
   if (fstat(fd, &st)) return result;
   if (S_ISREG(st.st_mode)) {
@@ -3059,11 +3071,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       char hp[path::kMax];
       bool follow = n == B_stat64 || n == B_stat64_extended;
       struct stat st;
-      bool have_st = false;
-      if (int e = follow ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
+      bool have_st = false, missing = false;
+      if (int e = follow ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st, nullptr, &missing)
                          : path::resolve(gstr(a[0]), false, hp))
         return Sys::fail(e);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
+      if (missing) return Sys::fail(d::ENOENT_);
       Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
       return r;

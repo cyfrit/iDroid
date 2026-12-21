@@ -137,9 +137,9 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
             const char* base_guest = nullptr, bool no_link_anywhere = false);
 // Like resolve(), and also gives the final component's lstat metadata, where the walk took
 // one that is not a link, so the caller need not stat the same file again. have_st says
-// whether it did.
+// whether it did. Optional missing is true only for a verified negative lookup.
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
-                 bool* have_st, const char* base_guest = nullptr);
+                 bool* have_st, const char* base_guest = nullptr, bool* missing = nullptr);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS).

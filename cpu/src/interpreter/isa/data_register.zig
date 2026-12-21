@@ -133,7 +133,7 @@ fn insertRandomTag(m: *Machine, op: *const Op, pc: u64) Stop!u64 {
         m.regs.rgsr_seed = (@as(u16, top) << 15) | (seed >> 1);
         offset |= @as(u4, top) << i;
     }
-    var tag = m.regs.rgsr_tag;
+    var tag: u4 = @truncate(m.regs.rgsr_tag);
     if (exclude == 0xffff) {
         tag = 0;
     } else if (offset == 0) {

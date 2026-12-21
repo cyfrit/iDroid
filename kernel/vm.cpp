@@ -47,6 +47,8 @@ uint64_t g_bits[kMaxPages / 64];  // 1 = used
 Lock g_lock;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
+thread_local uint64_t t_next_fixed_base = 0;
+thread_local uint64_t t_next_fixed_len = 0;
 std::atomic<uint64_t> g_used_pages{0};  // total 1-bits in g_bits (includes nesting range)
 
 constexpr int kMaxRoRanges = 256;
@@ -359,6 +361,13 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align, bool heap) {
   if (align < 0x10000) align = 0x10000;
 #endif
   if ((align & (align - 1)) != 0 || align >= g_guest_hi) return 0;
+  if (!heap && t_next_fixed_base && len == t_next_fixed_len &&
+      (t_next_fixed_base & (align - 1)) == 0 && claim_if_free(t_next_fixed_base, len)) {
+    uint64_t a = t_next_fixed_base;
+    t_next_fixed_base = 0;
+    t_next_fixed_len = 0;
+    return a;
+  }
   uint64_t step = align / kPage;
   Guard g;
   auto search_any = [&](uint64_t from, uint64_t to) -> uint64_t {
@@ -490,6 +499,11 @@ uint64_t allocate_in_ranges(uint64_t len, uint64_t align, uint64_t r1_lo, uint64
 
 }  // namespace
 
+void set_next_alloc_hint(uint64_t base, uint64_t exact_len) {
+  t_next_fixed_base = base;
+  t_next_fixed_len = exact_len;
+}
+
 static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, int prot,
                       void* staged, PrepareMapping prepare = nullptr, void* context = nullptr) {
   if (size == 0 || size > UINT64_MAX - (kPage - 1)) return 4;  // KERN_INVALID_ARGUMENT
@@ -507,6 +521,13 @@ static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t 
   }
   bool claimed = false;
   if (flags & 1) {  // VM_FLAGS_ANYWHERE
+    if (t_next_fixed_base && len == t_next_fixed_len &&
+        (t_next_fixed_base & (align - 1)) == 0 && claim_if_free(t_next_fixed_base, len)) {
+      addr = t_next_fixed_base;
+      t_next_fixed_base = 0;
+      t_next_fixed_len = 0;
+      claimed = true;
+    } else {
     const bool heap = is_heap_tag(flags >> 24);
     if (heap) {
       uint64_t hint = (addr >= kHeapRangeLo && addr < kHeapRangeHi) ? addr : kHeapRangeLo;
@@ -540,6 +561,7 @@ static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t 
     }
     if (!addr) return 3;  // KERN_NO_SPACE
     claimed = true;
+    }
   } else if (addr < kGuestLo || (addr & (kPage - 1)) || (addr & mask)) {
     return 1;  // KERN_INVALID_ADDRESS
   } else if (!range_in_guest(addr, len)) {

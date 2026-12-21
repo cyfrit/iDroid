@@ -85,7 +85,7 @@ struct Msg {
   }
 
   void free_body() {
-    if (body && body != small_body) shm::free(body);
+    if (body && body != small_body && body != reinterpret_cast<uint8_t*>(this + 1)) shm::free(body);
   }
 };
 static_assert(sizeof(Msg) <= 112);  // shm's 128-byte class includes a 16-byte header
@@ -257,7 +257,50 @@ struct Task {
 // every lookup, which is the leak of #1524 over again.
 constexpr uint32_t kMaxIoObjects = kMaxPorts;
 
+// Slot ownership crosses processes. Only the bitmap is shared by the
+// allocator and receivers. The port lock still orders rights and wakeups.
+struct ShortMessages {
+  static constexpr unsigned kGroups = 4;
+  static constexpr unsigned kPayload = 128;
+  static_assert(std::atomic<uint64_t>::is_always_lock_free);
+  struct Slot {
+    Msg msg;
+    uint8_t tail[kPayload];
+  };
+  static_assert(offsetof(Slot, tail) == sizeof(Msg));
+  std::atomic<uint64_t> used[kGroups];
+  Slot slots[kGroups * 64];
+
+  Msg* take() {
+    for (unsigned group = 0; group < kGroups; ++group) {
+      auto& bits = used[group];
+      auto mask = bits.load(std::memory_order_relaxed);
+      while (mask != UINT64_MAX) {
+        unsigned bit = __builtin_ctzll(~mask);
+        if (bits.compare_exchange_weak(mask, mask | (1ull << bit), std::memory_order_acquire,
+                                       std::memory_order_relaxed)) {
+          Msg* m = &slots[group * 64 + bit].msg;
+          *m = {};
+          return m;
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  void release(Msg* m) {
+    uintptr_t off = reinterpret_cast<uintptr_t>(m) - reinterpret_cast<uintptr_t>(slots);
+    if (off >= sizeof(slots)) {
+      shm::free(m);
+      return;
+    }
+    const size_t index = off / sizeof(Slot);
+    used[index / 64].fetch_and(~(1ull << (index % 64)), std::memory_order_release);
+  }
+};
+
 struct Ipc {
+  ShortMessages short_messages;
   shm::Lock lock;
   uint32_t port_hi;             // one past highest port id ever allocated (1..kMaxPorts)
   uint32_t port_free_head;      // FIFO ring head of recycled port ids
@@ -1032,7 +1075,7 @@ void destroy_msg(Msg* m) {
   }
   shm::free(m->descs);
   m->free_body();
-  shm::free(m);
+  g->short_messages.release(m);
 }
 
 static __attribute__((noinline)) void log_message_strings(const Msg* m) {
@@ -1493,7 +1536,12 @@ uint64_t scan_msg_descriptors(const uint8_t* buf, uint32_t size, uint32_t bits,
 
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
                     Sender sender, Msg** out, DeallocList* deallocs = nullptr) {
-  Msg* m = shm::make<Msg>();
+  const bool small = !(bits & 0x80000000u) && size <= 24 + ShortMessages::kPayload;
+  const bool inline_tail = small && size > 24 + sizeof(Msg::small_body);
+  Msg* m = small ? g->short_messages.take() : nullptr;
+  if (!m) {
+    m = inline_tail ? static_cast<Msg*>(shm::alloc(sizeof(Msg) + size - 24)) : shm::make<Msg>();
+  }
   m->bits = bits & 0x80000000u;
   m->id = id;
   // Kernel replies and notifications have a fixed audit token. Avoid taking the
@@ -1515,7 +1563,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   }
   uint32_t local_disp = (bits >> 8) & 0x1F;
   if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
-    shm::free(m);
+    g->short_messages.release(m);
     return MACH_SEND_INVALID_RIGHT;
   }
   if (local && m->reply_right == R_NONE) m->reply_right = result_type(local_disp);
@@ -1612,7 +1660,12 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
     return MACH_SEND_INVALID_DATA;
   }
   if (p != end) {
-    m->init_body(static_cast<uint32_t>(end - p));
+    if (inline_tail) {
+      m->body = reinterpret_cast<uint8_t*>(m + 1);
+      m->body_len = size - 24;
+    } else {
+      m->init_body(static_cast<uint32_t>(end - p));
+    }
     memcpy(m->body, p, m->body_len);
   }
   *out = m;
@@ -1633,7 +1686,7 @@ void free_msg_storage(Msg* m) {
   }
   if (m->descs) shm::free(m->descs);
   m->free_body();
-  shm::free(m);
+  g->short_messages.release(m);
 }
 
 struct CopyoutMeta {

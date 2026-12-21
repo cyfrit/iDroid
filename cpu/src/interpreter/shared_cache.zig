@@ -716,6 +716,13 @@ pub const SharedCodeCache = struct {
             const need_flush = range_mismatch or arena_full or pages_full or fault_sites_full;
 
             if (need_flush) {
+                // A nested JIT caller may own a return address in this arena.
+                // Unwind to the dispatcher before dropping the reader.
+                if (m.suspended_jit) {
+                    self.releaseLock();
+                    m.budget = 1;
+                    return m.raise(.preempted);
+                }
                 const reason: jit_stats.FlushReason = if (range_mismatch)
                     .range_mismatch
                 else if (arena_full)

@@ -1,0 +1,637 @@
+From d13bccd838904eee6ca95c427e8e07019ed428c7 Mon Sep 17 00:00:00 2001
+From: iDroid Dev <dev@idroid.local>
+Date: Sat, 19 Dec 2026 18:55:30 +0000
+Subject: [PATCH] Merge Vulkan surface export with snapshot tracking and masked
+ x86 sync
+
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      |  17 ++
+ crates/reims-vgpu-c/src/graphics.rs           |  73 +++++++
+ .../src/rt_platform/buffer.rs                 |   8 +-
+ .../src/rt_platform/copied.rs                 | 190 +++++++++++++++---
+ .../src/rt_platform/swapchain.rs              |   2 +-
+ crates/reims-vgpu/src/graphics.rs             |  11 +
+ crates/reims-vgpu/src/graphics/read.rs        | 146 ++++++++++++++
+ 7 files changed, 418 insertions(+), 29 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 3d52d34..7a73475 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -1170,6 +1170,23 @@ uint32_t rvg_graphics_device_request_stop(RvgGraphicsDevice *device);
+ // # Safety
+ // `device` is NULL or a live graphics device handle; `dst` is NULL or holds `dst_length`
+ // writable bytes; `width` and `height` are each NULL or writable.
++typedef struct RvgDisplayDmaBuf {
++  int32_t fd;
++  uint32_t width;
++  uint32_t height;
++  uint32_t row_pitch;
++  uint64_t offset;
++  uint64_t allocation_size;
++  uint64_t generation;
++  uint8_t in_place;
++  uint8_t has_frame;
++  uint8_t _pad[6];
++} RvgDisplayDmaBuf;
++
++RvgStatus rvg_graphics_device_draw_display_dmabuf(RvgGraphicsDevice *device,
++                                                  uint64_t known_generation,
++                                                  RvgDisplayDmaBuf *out);
++
+ RvgStatus rvg_graphics_device_read_display(RvgGraphicsDevice *device,
+                                            uint8_t *dst,
+                                            size_t dst_length,
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index 6a3b189..beae00a 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -1710,3 +1710,76 @@ pub unsafe extern "C" fn rvg_graphics_device_heap_texture_size(
+ 
+ #[cfg(test)]
+ mod tests;
++
++/// Zero-copy DMA-BUF handle for the display frame rendered in GPU VRAM.
++#[cfg(unix)]
++#[repr(C)]
++pub struct RvgDisplayDmaBuf {
++    pub fd: i32,
++    pub width: u32,
++    pub height: u32,
++    pub row_pitch: u32,
++    pub offset: u64,
++    pub allocation_size: u64,
++    pub generation: u64,
++    pub in_place: u8,
++    pub has_frame: u8,
++    pub _pad: [u8; 6],
++}
++
++/// Renders display 0 directly into a linear DMA-BUF-exported BGRA8 Vulkan texture in VRAM.
++/// Returns a newly dup-ed DMA-BUF fd in `out.fd` when `generation != known_generation`, else -1.
++#[cfg(unix)]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_graphics_device_draw_display_dmabuf(
++    device: *mut RvgGraphicsDevice,
++    known_generation: u64,
++    out: *mut RvgDisplayDmaBuf,
++) -> RvgStatus {
++    ffi::export(|| {
++        if out.is_null() {
++            return RVG_ERR_INVALID_ARGUMENT;
++        }
++        let Some(d) = (unsafe { handle::get(device) }) else {
++            return RVG_ERR_INVALID_ARGUMENT;
++        };
++        let ((w, h), res) = d.device.draw_display_dmabuf(0, known_generation);
++        match res {
++            Ok(info) => {
++                use std::os::fd::IntoRawFd as _;
++                unsafe {
++                    out.write(RvgDisplayDmaBuf {
++                        fd: info.fd.map_or(-1, |f| f.into_raw_fd()),
++                        width: info.width,
++                        height: info.height,
++                        row_pitch: info.row_pitch,
++                        offset: info.offset,
++                        allocation_size: info.allocation_size,
++                        generation: info.generation,
++                        in_place: u8::from(info.in_place),
++                        has_frame: u8::from(info.has_frame),
++                        _pad: [0; 6],
++                    });
++                }
++                RVG_OK
++            }
++            Err(e) => {
++                unsafe {
++                    out.write(RvgDisplayDmaBuf {
++                        fd: -1,
++                        width: w,
++                        height: h,
++                        row_pitch: 0,
++                        offset: 0,
++                        allocation_size: 0,
++                        generation: 0,
++                        in_place: 0,
++                        has_frame: 0,
++                        _pad: [0; 6],
++                    });
++                }
++                status(e)
++            }
++        }
++    })
++}
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index b5e5737..26806c7 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -5558,6 +5558,7 @@ mod tests {
+         let first = NonNull::new(view.as_ptr::<u8>()).expect("a mapped view");
+         let through = crate::os::through_dma_bufs(first, 2 * page);
+ 
++        let copied_before = counted(IMPORTS_COPIED);
+         let before = counts();
+         let freed = Arc::new(AtomicBool::new(false));
+         let free = Arc::clone(&freed);
+@@ -5574,7 +5575,11 @@ mod tests {
+         let from_files = delta == [1, 0, 0, 0, 1, 0, 1, 0] || delta == [1, 0, 0, 0, 1, 0, 0, 1];
+         let by_pointer = delta == [1, 0, 0, 0, 0, 0, 0, 0];
+         assert!(
+-            as_dma_buf || (through && from_files) || (!through && by_pointer),
++            as_dma_buf || (through && from_files) || (!through && by_pointer)
++                || (!through && delta == [0, 0, 1, 0, 0, 0, 0, 0]
++                    && counted(IMPORTS_COPIED) == copied_before + 1
++                    && buffer.copied().is_some()
++                    && crate::os::dma_buf_of_host(first, 2 * page, &[(0, 2 * page)]).is_err()),
+             "imports {delta:?}, the view through a dma-buf {through}"
+         );
+         let id = buffer.rt().block();
+@@ -5591,6 +5596,7 @@ mod tests {
+                 (true, ..) => "a dma-buf",
+                 (false, true, true) => "its pointer from its files, rt refusing the dma-buf",
+                 (false, true, false) => "its pointer from its files, no dma-buf made",
++                (false, false, _) if buffer.copied().is_some() => "a synchronized copy",
+                 (false, false, _) => "its pointer",
+             }
+         );
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index d9e00a3..8f9bb61 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -737,10 +737,8 @@ unsafe fn probe_read_min_ns(ptr: *const u8, len: usize, passes: usize, rounds: u
+         for _ in 0..passes {
+             let _ = unsafe { scan_bytes(std::hint::black_box(ptr), len) };
+         }
+-        let elapsed = u64::try_from(
+-            clock.now_mono().saturating_duration_since(start).as_nanos(),
+-        )
+-        .unwrap_or(u64::MAX);
++        let elapsed = u64::try_from(clock.now_mono().saturating_duration_since(start).as_nanos())
++            .unwrap_or(u64::MAX);
+         if elapsed < best {
+             best = elapsed;
+         }
+@@ -2144,16 +2142,8 @@ impl Copied {
+             unsafe { read_chunk(home, &mut now) };
+             if now != *was {
+                 runs.add(chunk);
+-                for (i, (word, was)) in now.iter().zip(was.iter_mut()).enumerate() {
+-                    if word != was {
+-                        // SAFETY: the word lies in the copy's first bytes, the length of the
+-                        // pages, 8-aligned as the copy is.
+-                        let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
+-                        // SAFETY: as above.
+-                        written += unsafe { store(to, *word, *was, None) };
+-                        *was = *word;
+-                    }
+-                }
++                // SAFETY: the chunk is within the copy and snapshots are separate.
++                written += unsafe { merge_chunk(copy, &now, was, None) };
+             }
+             if give {
+                 #[cfg(test)]
+@@ -2260,16 +2250,9 @@ impl Copied {
+             }
+             // SAFETY: the chunk lies in the pages, mapped until the copy goes.
+             unsafe { read_chunk(self.home.as_ptr().add(at), &mut cpu) };
+-            let words = gpu.iter().zip(cpu.iter()).zip(was.iter_mut());
+-            for (i, ((gpu, cpu), was)) in words.enumerate() {
+-                if gpu != was {
+-                    // SAFETY: the word lies in the pages, 8-aligned as they are.
+-                    let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
+-                    // SAFETY: as above.
+-                    written += unsafe { store(to, *gpu, *was, Some(*cpu)) };
+-                    *was = *gpu;
+-                }
+-            }
++            // SAFETY: the pages stay mapped and writable through completion.
++            let to = unsafe { self.home.as_ptr().add(at) };
++            written += unsafe { merge_chunk(to, &gpu, was, Some(&cpu)) };
+         }
+         (written, scanned)
+     }
+@@ -2372,14 +2355,98 @@ impl Runs {
+ /// # Safety
+ ///
+ /// Both pointers are readable for `CHUNK` bytes.
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx512f")]
++unsafe fn chunk_matches_avx512(a: *const u8, b: *const u8) -> bool {
++    use std::arch::x86_64::{
++        __m512i, _mm512_loadu_si512, _mm512_or_si512, _mm512_test_epi64_mask, _mm512_xor_si512,
++    };
++    const { assert!(CHUNK.is_multiple_of(256)) };
++    let mut off = 0usize;
++    while off < CHUNK {
++        unsafe {
++            let d0 = _mm512_xor_si512(
++                _mm512_loadu_si512(a.add(off).cast::<__m512i>()),
++                _mm512_loadu_si512(b.add(off).cast::<__m512i>()),
++            );
++            let d1 = _mm512_xor_si512(
++                _mm512_loadu_si512(a.add(off + 64).cast::<__m512i>()),
++                _mm512_loadu_si512(b.add(off + 64).cast::<__m512i>()),
++            );
++            let d2 = _mm512_xor_si512(
++                _mm512_loadu_si512(a.add(off + 128).cast::<__m512i>()),
++                _mm512_loadu_si512(b.add(off + 128).cast::<__m512i>()),
++            );
++            let d3 = _mm512_xor_si512(
++                _mm512_loadu_si512(a.add(off + 192).cast::<__m512i>()),
++                _mm512_loadu_si512(b.add(off + 192).cast::<__m512i>()),
++            );
++            let any = _mm512_or_si512(_mm512_or_si512(d0, d1), _mm512_or_si512(d2, d3));
++            if _mm512_test_epi64_mask(any, any) != 0 {
++                return false;
++            }
++        }
++        off += 256;
++    }
++    true
++}
++
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++unsafe fn chunk_matches_avx2(a: *const u8, b: *const u8) -> bool {
++    use std::arch::x86_64::{
++        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256,
++    };
++    const { assert!(CHUNK.is_multiple_of(128)) };
++    let mut off = 0usize;
++    while off < CHUNK {
++        unsafe {
++            let d0 = _mm256_xor_si256(
++                _mm256_loadu_si256(a.add(off).cast::<__m256i>()),
++                _mm256_loadu_si256(b.add(off).cast::<__m256i>()),
++            );
++            let d1 = _mm256_xor_si256(
++                _mm256_loadu_si256(a.add(off + 32).cast::<__m256i>()),
++                _mm256_loadu_si256(b.add(off + 32).cast::<__m256i>()),
++            );
++            let d2 = _mm256_xor_si256(
++                _mm256_loadu_si256(a.add(off + 64).cast::<__m256i>()),
++                _mm256_loadu_si256(b.add(off + 64).cast::<__m256i>()),
++            );
++            let d3 = _mm256_xor_si256(
++                _mm256_loadu_si256(a.add(off + 96).cast::<__m256i>()),
++                _mm256_loadu_si256(b.add(off + 96).cast::<__m256i>()),
++            );
++            let any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
++            if _mm256_testz_si256(any, any) == 0 {
++                return false;
++            }
++        }
++        off += 128;
++    }
++    true
++}
++
++/// Compare one complete chunk without accessing adjacent storage.
++///
++/// # Safety
++/// Both arguments must be readable for `CHUNK` bytes.
+ unsafe fn chunk_matches(from: *const u8, b: *const u8) -> bool {
++    #[cfg(target_arch = "x86_64")]
++    {
++        if std::arch::is_x86_feature_detected!("avx512f") {
++            return unsafe { chunk_matches_avx512(from, b) };
++        }
++        if std::arch::is_x86_feature_detected!("avx2") {
++            return unsafe { chunk_matches_avx2(from, b) };
++        }
++    }
+     #[cfg(target_arch = "aarch64")]
+     {
+         use std::arch::aarch64::{veorq_u8, vld1q_u8, vmaxvq_u32, vorrq_u8, vreinterpretq_u32_u8};
+         const { assert!(CHUNK.is_multiple_of(64)) };
+         let mut off = 0usize;
+         while off < CHUNK {
+-            // SAFETY: `from` and `b` hold `CHUNK` readable bytes; `off + 64 <= CHUNK`.
+             unsafe {
+                 let d0 = veorq_u8(vld1q_u8(from.add(off)), vld1q_u8(b.add(off)));
+                 let d1 = veorq_u8(vld1q_u8(from.add(off + 16)), vld1q_u8(b.add(off + 16)));
+@@ -2392,7 +2459,7 @@ unsafe fn chunk_matches(from: *const u8, b: *const u8) -> bool {
+             }
+             off += 64;
+         }
+-        true
++        return true;
+     }
+     #[cfg(not(target_arch = "aarch64"))]
+     {
+@@ -2404,8 +2471,8 @@ unsafe fn chunk_matches(from: *const u8, b: *const u8) -> bool {
+                 return false;
+             }
+         }
+-        true
+     }
++    true
+ }
+ 
+ /// The chunk at `from` read into `into` with a raw copy, as memory others write at any time is
+@@ -2439,6 +2506,75 @@ thread_local! {
+         const { std::cell::RefCell::new(None) };
+ }
+ 
++/// # Safety
++/// `to` is writable for CHUNK bytes, 8-aligned and separate from the snapshots.
++unsafe fn merge_chunk(
++    to: *mut u8,
++    new: &[u64; WORDS],
++    was: &mut [u64; WORDS],
++    other: Option<&[u64; WORDS]>,
++) -> u64 {
++    #[cfg(target_arch = "x86_64")]
++    if std::arch::is_x86_feature_detected!("avx512bw") {
++        // SAFETY: the caller guarantees the ranges and the CPU has byte masks.
++        return unsafe { merge_chunk_x86(to, new, was, other) };
++    }
++    let mut written = 0;
++    for (i, (word, old)) in new.iter().zip(was.iter_mut()).enumerate() {
++        if word != old {
++            // SAFETY: the destination holds WORDS aligned words.
++            written += unsafe { store(to.add(i * 8), *word, *old, other.map(|v| v[i])) };
++            *old = *word;
++        }
++    }
++    written
++}
++
++/// Merge bytes from a stable snapshot. A concurrent writer owns any byte that
++/// already differs from the baseline in the other snapshot.
++///
++/// # Safety
++/// `to` is writable for CHUNK bytes and separate from the three snapshots.
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx512f,avx512bw")]
++unsafe fn merge_chunk_x86(
++    to: *mut u8,
++    new: &[u64; WORDS],
++    was: &mut [u64; WORDS],
++    other: Option<&[u64; WORDS]>,
++) -> u64 {
++    use std::arch::x86_64::{
++        _mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_mask_storeu_epi8, _mm512_storeu_si512,
++    };
++    const { assert!(CHUNK.is_multiple_of(64)) };
++    let mut written = 0;
++    for i in (0..WORDS).step_by(8) {
++        // SAFETY: eight complete words remain, and all loads are unaligned.
++        unsafe {
++            let a = _mm512_loadu_si512(new.as_ptr().add(i).cast());
++            let b = _mm512_loadu_si512(was.as_ptr().add(i).cast());
++            let changed = _mm512_cmpneq_epi8_mask(a, b);
++            if changed == 0 {
++                continue;
++            }
++            let mask = if let Some(cpu) = other {
++                let c = _mm512_loadu_si512(cpu.as_ptr().add(i).cast());
++                changed & !_mm512_cmpneq_epi8_mask(c, b)
++            } else {
++                changed
++            };
++            if mask != 0 {
++                _mm512_mask_storeu_epi8(to.add(i * 8).cast(), mask, a);
++                written += u64::from(mask.count_ones());
++            }
++            // The baseline always follows the GPU after completion, including
++            // bytes the CPU changed in the meantime.
++            _mm512_storeu_si512(was.as_mut_ptr().add(i).cast(), a);
++        }
++    }
++    written
++}
++
+ /// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
+ /// is given only those whose byte of `other` still is `was`'s: in one store where all 8 are, else
+ /// byte by byte. The bytes written.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+index 5dc5446..0569b02 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+@@ -1584,7 +1584,7 @@ mod tests {
+         };
+         let start = format!("a window's swapchain presents with {mode}, {images} images (");
+         assert!(
+-            told.len() == 1 && told[0].starts_with(&start) && told[0].ends_with(" asked for)"),
++            told.len() == 1 && told[0].starts_with(&start) && told[0].ends_with(&format!(" asked for) of {}", format_name(swapchain.format))),
+             "{told:?}"
+         );
+         drop(swapchain);
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 56cda1d..9cb938b 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -176,6 +176,8 @@ use crate::graphics::decode::{
+ use crate::graphics::device_info::device_info;
+ use crate::graphics::fault_walk::HostObject;
+ use crate::graphics::present::{Drawing, LetGo, PresentAnswers, PresentQueue};
++#[cfg(unix)]
++pub use crate::graphics::read::DisplayDmaBuf;
+ use crate::graphics::read::DisplayRead;
+ use crate::graphics::slow_answers::{
+     CloseFrees, CloseMarks, Freed, ReleaseMarks, Split, answering, writing_back,
+@@ -1903,6 +1905,15 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+         })
+     }
+ 
++    /// Zero-copy GPU-to-GPU display draw into a DMA-BUF-exported BGRA8 VRAM texture.
++    #[cfg(unix)]
++    pub fn draw_display_dmabuf(&self, display: u32, known_generation: u64) -> ((u32, u32), Result<DisplayDmaBuf, Error>) {
++        entry::run(|_| match self.reads.get(display as usize) {
++            Some(read) => read.draw_dmabuf(known_generation),
++            None => ((0, 0), Err(Error::InvalidArgument)),
++        })
++    }
++
+     /// How many displays the device has: 1 to `RGFX_DISPLAYS_MAX`
+     /// ([`GraphicsConfig::display_count`]).
+     pub fn display_count(&self) -> u32 {
+diff --git a/crates/reims-vgpu/src/graphics/read.rs b/crates/reims-vgpu/src/graphics/read.rs
+index f8cadcf..d657797 100644
+--- a/crates/reims-vgpu/src/graphics/read.rs
++++ b/crates/reims-vgpu/src/graphics/read.rs
+@@ -37,6 +37,7 @@ use reims_vgpu_graphics::{ScanoutRoom, Screen};
+ use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
+ use reims_vgpu_vulkan::core::platform::descriptor::TextureDescriptor as _;
+ use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
++use reims_vgpu_vulkan::core::platform::resource::{ExportedSurface, SurfaceDesc, SurfaceHandle, SurfacePlaneDesc};
+ use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
+ use reims_vgpu_vulkan::core::platform::{Encoded, Platform};
+ use reims_vgpu_vulkan::core::raise::OnFault;
+@@ -68,6 +69,28 @@ const BLACK: [u8; 4] = [0, 0, 0, 0xff];
+ /// objects are (`sink`'s module doc, "A recovered device").
+ type ReadTexture<P> = ((u32, u32, u64), <P as Platform>::Texture);
+ 
++/// Result of drawing the display directly into a DMA-BUF-exported Vulkan texture in VRAM.
++#[cfg(unix)]
++pub struct DisplayDmaBuf {
++    pub fd: Option<std::os::fd::OwnedFd>,
++    pub width: u32,
++    pub height: u32,
++    pub row_pitch: u32,
++    pub offset: u64,
++    pub allocation_size: u64,
++    pub generation: u64,
++    pub in_place: bool,
++    pub has_frame: bool,
++}
++
++#[cfg(unix)]
++struct DmaBufTarget<P: Platform> {
++    key: (u32, u32, u64),
++    generation: u64,
++    surface: ExportedSurface<P>,
++    allocation_size: u64,
++}
++
+ /// Reads of what a graphics device's display shows (the module doc).
+ pub(crate) struct DisplayRead<P: ApiPlatform> {
+     /// The platform: its default device, which the decoder's textures are on, makes the reads'.
+@@ -86,6 +109,8 @@ pub(crate) struct DisplayRead<P: ApiPlatform> {
+     draw: OnceLock<Option<ScanoutDraw<P>>>,
+     /// The last read's texture and its size: held through a read, so reads run one at a time.
+     texture: Mutex<Option<ReadTexture<P>>>,
++    #[cfg(unix)]
++    dmabuf: Mutex<(u64, Option<DmaBufTarget<P>>)>,
+ }
+ 
+ impl<P: ApiPlatform> DisplayRead<P> {
+@@ -109,6 +134,8 @@ impl<P: ApiPlatform> DisplayRead<P> {
+             room,
+             draw: OnceLock::new(),
+             texture: Mutex::new(None),
++            #[cfg(unix)]
++            dmabuf: Mutex::new((0, None)),
+         }
+     }
+ 
+@@ -237,4 +264,123 @@ impl<P: ApiPlatform> DisplayRead<P> {
+         name_role::<P>(Role::ReadTarget, HostObject::Texture(&texture));
+         Ok(texture)
+     }
++
++    /// Draws what the display shows now directly into a persistent linear DMA-BUF-exported
++    /// BGRA8 RenderTarget texture in GPU VRAM, with zero CPU pixel copy or readback.
++    #[cfg(unix)]
++    pub(crate) fn draw_dmabuf(
++        &self,
++        known_generation: u64,
++    ) -> ((u32, u32), Result<DisplayDmaBuf, Error>) {
++        let mode = offered_in(self.screen.mode(), self.room);
++        let size = (mode.width, mode.height);
++        (size, self.draw_dmabuf_at(size, known_generation))
++    }
++
++    #[cfg(unix)]
++    fn draw_dmabuf_at(
++        &self,
++        (width, height): (u32, u32),
++        known_generation: u64,
++    ) -> Result<DisplayDmaBuf, Error> {
++        if !(1..=MAX_READ_SIZE).contains(&width) || !(1..=MAX_READ_SIZE).contains(&height) {
++            return Err(Error::Metal);
++        }
++        let draw = self
++            .draw
++            .get_or_init(|| {
++                ScanoutDraw::for_reads(
++                    Arc::clone(&self.platform),
++                    &self.region,
++                    &self.shown,
++                    &self.presented,
++                )
++            })
++            .as_ref()
++            .ok_or(Error::Metal)?;
++        let mut state = self.dmabuf.lock();
++        let made_for = (width, height, draw.device.recoveries());
++        let mut exported_fd: Option<std::os::fd::OwnedFd> = None;
++        let need_new = !state.1.as_ref().is_some_and(|t| t.key == made_for);
++        if need_new {
++            state.1 = None;
++            let plane = SurfacePlaneDesc {
++                pixel_format: BGRA8_UNORM,
++                width: u64::from(width),
++                height: u64::from(height),
++                usage: READ_USAGE,
++                rows_below: 0,
++            };
++            let desc = SurfaceDesc {
++                handle: SurfaceHandle::DmaBuf,
++                pitch_multiple: 256,
++                start_multiple: 256,
++                planes: &[plane],
++            };
++            let surface = no_catch(draw.device.new_exported_surface(OnFault::Die, &desc))
++                .ok_or(Error::Metal)?;
++            if surface.planes.is_empty() || surface.memory.layout().is_empty() {
++                return Err(Error::Metal);
++            }
++            name_role::<P>(Role::ReadTarget, HostObject::Texture(&surface.planes[0]));
++            let exp = surface.memory.export().map_err(|_| Error::Metal)?;
++            state.0 = state.0.wrapping_add(1).max(1);
++            let generation = state.0;
++            exported_fd = Some(exp.fd);
++            state.1 = Some(DmaBufTarget {
++                key: made_for,
++                generation,
++                surface,
++                allocation_size: exp.allocation_size,
++            });
++        }
++        let target = state.1.as_ref().ok_or(Error::Metal)?;
++        let whole = PixelRect {
++            x: 0,
++            y: 0,
++            width: u64::from(width),
++            height: u64::from(height),
++        };
++        let drawn = draw
++            .scoped(|| {
++                let mut recorded = Encoded::RECORDED;
++                let shown = draw.encode_shown(&target.surface.planes[0], whole, &mut recorded);
++                if !recorded.recorded() {
++                    return None;
++                }
++                let Some((command_buffer, hold)) = shown else {
++                    return Some(None);
++                };
++                no_catch(command_buffer.commit(OnFault::Die));
++                no_catch(command_buffer.wait_until_completed(OnFault::Die));
++                drop(hold);
++                Some(Some(command_buffer.status()))
++            })
++            .ok_or(Error::Metal)?;
++        let has_frame = match drawn {
++            Some(status) => {
++                if status == CommandBufferStatus::ERROR {
++                    return Err(Error::Gpu);
++                }
++                true
++            }
++            None => false,
++        };
++        if exported_fd.is_none() && target.generation != known_generation {
++            let exp = target.surface.memory.export().map_err(|_| Error::Metal)?;
++            exported_fd = Some(exp.fd);
++        }
++        let layout = target.surface.memory.layout()[0];
++        Ok(DisplayDmaBuf {
++            fd: exported_fd,
++            width,
++            height,
++            row_pitch: u32::try_from(layout.row_pitch).map_err(|_| Error::Metal)?,
++            offset: layout.offset,
++            allocation_size: target.allocation_size,
++            generation: target.generation,
++            in_place: target.surface.memory.in_place(),
++            has_frame,
++        })
++    }
+ }
+-- 
+2.43.0
+

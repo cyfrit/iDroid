@@ -263,7 +263,7 @@ int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t
   if (int e = read_guest_flags(file, -1, true, actual, nullptr)) return e;
   if (uid && (uid != owner || ((desired ^ *actual) & 0xffff0000u))) return EPERM_;
   if (*actual != expected) return 0;
-  if (*actual == desired && !(g_macos_ssv && (desired & UF_TRACKED_))) return 0;
+  if (*actual == desired && !(desired & UF_TRACKED_)) return 0;
   return set_guest_flags(file, -1, desired);
 }
 
@@ -274,7 +274,7 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   if (r != 0) return err(errno);
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
   uint32_t document = 0;
-  if (g_macos_ssv && (flags & UF_TRACKED_)) {
+  if (flags & UF_TRACKED_) {
     uint32_t before;
     if (int e = read_guest_flags(host_path, fd, follow, &before, &document)) return e;
     if (!document) {
@@ -491,7 +491,7 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
   if (n == sizeof(uint32_t)) {
     *flags = record.before.flags;
     // Legacy Data trees can have a separate ID, or only UF_TRACKED.
-    if (!document || !g_macos_ssv || !(*flags & UF_TRACKED_)) return 0;
+    if (!document || !(*flags & UF_TRACKED_)) return 0;
     uint32_t old;
     n = read(kDocumentAttr, &old, sizeof old);
     if (n < 0) return errno == ENODATA ? 0 : err(errno);

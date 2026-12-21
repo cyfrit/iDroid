@@ -30,6 +30,8 @@ inline constexpr uint64_t kDefaultRangeEnd = 0x400000000ull;  // ~ARM64_MAX_OFFS
 inline constexpr uint64_t kHeapRangeLo = 0x500000000ull;   // 10 GiB data range, as XNU carves it
 inline constexpr uint64_t kHeapRangeHi = 0x780000000ull;
 inline constexpr uint64_t kAllocHint = 0x310000000ull;     // default range, above the cache
+inline constexpr uint64_t kReimsFixedBase = 0x400000000ull; // fixed AOT slot for reims-graphics.bundle
+void set_next_alloc_hint(uint64_t base, uint64_t exact_len);
 bool is_heap_tag(uint32_t tag);
 
 inline uint64_t round_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }

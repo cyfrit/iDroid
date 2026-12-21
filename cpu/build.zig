@@ -44,4 +44,18 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run idroid_cpu unit tests");
     test_step.dependOn(&run_tests.step);
+
+    if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
+        const diff = b.createModule(.{
+            .root_source_file = b.path("src/aot_diff_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        diff.addOptions("build_options", opts);
+        diff.addAssemblyFile(b.path("src/direct_probes_x86_64.S"));
+        const run_diff = b.addRunArtifact(b.addTest(.{ .root_module = diff }));
+        run_diff.has_side_effects = true;
+        b.step("test-aot", "Compare IDROID_AOT_IMAGE against the interpreter").dependOn(&run_diff.step);
+    }
 }

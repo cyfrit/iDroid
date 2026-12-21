@@ -76,7 +76,11 @@ namespace { bool dns_publisher_alive(); }
 // During a handover, never take another source's gateway or transport.
 NetworkRoute network_route() {
   NetworkRoute route{net_ipv4_source()};
-  if (!route.addr || !dns_publisher_alive()) return route;
+  if (!route.addr) return route;
+  if (!dns_publisher_alive()) {
+    if (wifi::enabled()) route.flags = 1u | 2u | 4u;  // default route + Wi-Fi transport
+    return route;
+  }
   char file[path::kMax + 32];
   snprintf(file, sizeof file, "%s/../network-v4", path::root());
   if (FILE* f = fopen(file, "rb")) {

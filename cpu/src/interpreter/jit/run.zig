@@ -5,11 +5,39 @@ const dispatch = @import("../dispatch.zig");
 const decode = @import("../decode.zig").decode;
 const shared_cache = @import("../shared_cache.zig");
 const global_cache = @import("../global_cache.zig");
+const aot = @import("../aot.zig");
 const jit_stats = @import("../jit_stats.zig");
 const mapping = @import("../../host/mapping.zig");
 const translate = @import("translate.zig");
 const memory = @import("../memory.zig");
 const Machine = machine.Machine;
+
+inline fn execBlock(m: *Machine, block: dispatch.Block) u64 {
+    const pkru = if (m.pku_shield) m.pku_jit_pkru else 0;
+    const next = if (pkru != 0) blk: {
+        machine.writePkru(pkru);
+        const n = block(m);
+        machine.writePkru(0);
+        break :blk n;
+    } else block(m);
+    if (next == 0 and m.exit != .none) return m.regs.pc;
+    return next;
+}
+
+fn interpretOneSlow(m: *Machine, pc: u64) u64 {
+    if (pc % 4 != 0) {
+        _ = m.raise(.{ .fault = .{ .address = pc, .access = .execute, .kind = .alignment } }) catch {};
+        return pc;
+    }
+    const word = m.fetch(pc) catch return pc;
+    const op = decode(word, pc);
+    const next = op.run(m, &op, pc) catch {
+        return if (m.exit == .supervisor_call) pc +% 4 else pc;
+    };
+    const remaining = @as(i32, @bitCast(m.budget)) - 1;
+    m.budget = @bitCast(remaining);
+    return next;
+}
 
 pub fn run(m: *Machine) !void {
     if (@import("builtin").cpu.arch != .x86_64) @compileError("JIT execution requires an x86-64 host");
@@ -27,8 +55,6 @@ pub fn run(m: *Machine) !void {
     const arena_base = @intFromPtr(m.code.executable.?.bytes.ptr);
     var pc = m.regs.pc;
     while (true) {
-        // Cache flush is performed only outside generated code. It drops all
-        // decoded page entries before the executable bump arena is reused.
         if (m.code.executable.?.bytes.len - m.code.executable_used < translate.max_bytes) m.code.flush(&m.memory);
         const page = dispatch.lookup(m, pc, true) catch |failure| {
             m.regs.pc = pc;
@@ -42,14 +68,16 @@ pub fn run(m: *Machine) !void {
         };
         const block: dispatch.Block = @ptrFromInt(arena_base + slot.*);
         m.code.remember(pc, block);
-        pc = block(m);
+        pc = execBlock(m, block) & ~@as(u64, 1);
+        if (m.force_interpret_one) {
+            m.force_interpret_one = false;
+            pc = interpretOneSlow(m, pc);
+        }
         if (m.exit != .none) {
             m.regs.pc = pc;
             m.code.releaseRetired();
             return;
         }
-        // Blocks charge the budget on entry (it may go negative) and handlers
-        // force an exit with a budget of one; both poll here.
         if (@as(i32, @bitCast(m.budget)) <= 1) {
             m.budget = dispatch.poll_interval;
             if (m.pause_requested.swap(false, .acq_rel) or m.application_yield.load(.acquire)) {
@@ -63,9 +91,6 @@ pub fn run(m: *Machine) !void {
     }
 }
 
-/// Interprets one cold basic block (up to 64 instructions) directly without
-/// touching `compile_lock`, allocating a `CodePage`, emitting `FaultSite`s,
-/// or consuming executable JIT arena memory.
 fn interpretColdBlock(m: *Machine, start_pc: u64) u64 {
     if (start_pc % 4 != 0) {
         _ = m.raise(.{ .fault = .{ .address = start_pc, .access = .execute, .kind = .alignment } }) catch {};
@@ -114,7 +139,6 @@ inline fn lookupRecent(m: *const Machine, pc: u64) ?dispatch.Block {
     return null;
 }
 
-// Bound speculative interpretation per thread, including across syscalls.
 threadlocal var contentions: u8 = 0;
 
 fn deferSharedCompile(gc: *const global_cache.GlobalCodeCache) bool {
@@ -128,19 +152,51 @@ fn runShared(m: *Machine) !void {
     const gc = &global_cache.global;
     sc.syncGlobalInvalidations(m, false);
     sc.enterReader(m);
-    defer sc.exitReader();
+    m.in_shared_reader = true;
+    defer if (m.in_shared_reader) {
+        m.in_shared_reader = false;
+        sc.exitReader();
+    };
 
+    const prof = jit_stats.isEnabled();
+    aot.global.prepareState(m);
     var pc = m.regs.pc;
+    var skip_aot_once: u64 = 0;
     while (true) {
+        if (!prof) {
+            const pkru = if (m.pku_shield) m.pku_jit_pkru else 0;
+            if (pkru != 0) machine.writePkru(pkru);
+            pc = aot.runFastInPkru(m, pc, 0, &skip_aot_once, aot.global.ro_lo, aot.global.ro_hi);
+            if (pkru != 0) machine.writePkru(0);
+            if (m.force_interpret_one) {
+                m.force_interpret_one = false;
+                pc = interpretOneSlow(m, pc);
+            }
+            if (m.exit != .none) {
+                m.regs.pc = pc;
+                return;
+            }
+            if (@as(i32, @bitCast(m.budget)) <= 1) {
+                m.budget = dispatch.poll_interval;
+                sc.pollReader(m);
+                if (m.pause_requested.swap(false, .acq_rel) or m.application_yield.load(.acquire)) {
+                    m.regs.pc = pc;
+                    m.exit = .preempted;
+                    return;
+                }
+                continue;
+            }
+        } else {
+            skip_aot_once = 0;
+        }
         if (lookupRecent(m, pc)) |block| {
             jit_stats.recordBlockEntry();
-            pc = block(m);
+            pc = execBlock(m, block);
         } else blk: {
-            // 1. Cross-process shared dyld_shared_cache JIT cache (when enabled & PC in RO ranges).
             if (gc.isEnabled() and gc.containsPc(pc)) {
                 if (gc.lookupBlockLockFree(m, pc)) |block| {
                     jit_stats.recordBlockEntry();
-                    pc = block(m);
+                    pc = execBlock(m, block);
                     break :blk;
                 }
                 if (!gc.isFull()) {
@@ -155,17 +211,14 @@ fn runShared(m: *Machine) !void {
                     };
                     if (gblock_opt) |block| {
                         jit_stats.recordBlockEntry();
-                        pc = block(m);
+                        pc = execBlock(m, block);
                         break :blk;
                     }
                 }
-                // Global cache full or machine config mismatch -> fall through cleanly to private cache
-                // without ever contending on the global cross-process compile_lock.
             }
-            // 2. Process-private SharedCodeCache.
             if (sc.lookupBlockTableLockFree(m, pc)) |block| {
                 jit_stats.recordBlockEntry();
-                pc = block(m);
+                pc = execBlock(m, block);
             } else if (!sc.shouldCompile(pc)) {
                 jit_stats.recordColdBlockInterpreted();
                 pc = interpretColdBlock(m, pc);
@@ -176,8 +229,16 @@ fn runShared(m: *Machine) !void {
                     return;
                 };
                 jit_stats.recordBlockEntry();
-                pc = block(m);
+                pc = execBlock(m, block);
             }
+        }
+        if ((pc & 1) != 0) {
+            pc &= ~@as(u64, 1);
+            skip_aot_once = pc;
+        }
+        if (m.force_interpret_one) {
+            m.force_interpret_one = false;
+            pc = interpretOneSlow(m, pc);
         }
         if (m.exit != .none) {
             jit_stats.recordBlockExit(if (m.exit == .supervisor_call) .svc else .other_trap);
@@ -198,4 +259,74 @@ fn runShared(m: *Machine) !void {
             jit_stats.recordBlockExit(.lookup_or_compile);
         }
     }
+}
+
+pub fn runSubcall(m: *Machine, start_pc: u64, expected_lr: u64, initial_skip: u64) u64 {
+    const sc = &shared_cache.global;
+    const gc = &global_cache.global;
+    aot.global.prepareState(m);
+    const pkru = if (m.pku_shield) m.pku_jit_pkru else 0;
+    var pc = start_pc;
+    var skip_aot_once: u64 = initial_skip;
+    while (pc != expected_lr or m.force_interpret_one) {
+        if (m.force_interpret_one) {
+            m.force_interpret_one = false;
+            pc = interpretOneSlow(m, pc);
+            skip_aot_once = 0;
+            if (m.exit != .none or pc == expected_lr) break;
+        }
+        if (@as(i32, @bitCast(m.budget)) <= 1) {
+            if (m.suspended_jit or !m.in_shared_reader) break;
+            sc.pollReader(m);
+            if (m.pause_requested.load(.acquire) or m.application_yield.load(.acquire)) break;
+            m.budget = dispatch.poll_interval;
+        }
+        if (pkru != 0) machine.writePkru(pkru);
+        pc = aot.runFastInPkru(m, pc, expected_lr, &skip_aot_once, aot.global.ro_lo, aot.global.ro_hi);
+        if (pkru != 0) machine.writePkru(0);
+        if (m.force_interpret_one) {
+            m.force_interpret_one = false;
+            pc = interpretOneSlow(m, pc);
+        }
+        if (pc == expected_lr or m.exit != .none) break;
+        if (@as(i32, @bitCast(m.budget)) <= 1) continue;
+        blk: {
+            if (gc.isEnabled() and gc.containsPc(pc)) {
+                if (gc.lookupBlockLockFree(m, pc)) |block| {
+                    pc = execBlock(m, block);
+                    break :blk;
+                }
+                if (!gc.isFull()) {
+                    if (!gc.shouldCompile(pc) or deferSharedCompile(gc)) {
+                        pc = interpretColdBlock(m, pc);
+                        break :blk;
+                    }
+                    if (gc.compileAndGet(m, pc) catch null) |block| {
+                        pc = execBlock(m, block);
+                        break :blk;
+                    }
+                }
+            }
+            if (sc.lookupBlockTableLockFree(m, pc)) |block| {
+                pc = execBlock(m, block);
+            } else if (!sc.shouldCompile(pc)) {
+                pc = interpretColdBlock(m, pc);
+            } else {
+                const block = sc.compileAndGet(m, pc) catch {
+                    return pc;
+                };
+                pc = execBlock(m, block);
+            }
+        }
+        if ((pc & 1) != 0) {
+            pc &= ~@as(u64, 1);
+            skip_aot_once = pc;
+        }
+        if (m.force_interpret_one) {
+            m.force_interpret_one = false;
+            pc = interpretOneSlow(m, pc);
+        }
+        if (m.exit != .none) break;
+    }
+    return pc;
 }
