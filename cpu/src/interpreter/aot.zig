@@ -96,6 +96,293 @@ comptime {
 const dispatch = @import("dispatch.zig");
 const memory = @import("memory.zig");
 
+pub const reg_magic_value: u64 = 0x3147_4552_544f_4149; // "IAOTREG1"
+pub const reg_version: u32 = 1;
+pub const max_dyn_mods: usize = 256;
+pub const aotd_msg_magic: u32 = 0x414f_5452; // "AOTR"
+
+pub const RegModEntry = extern struct {
+    state: std.atomic.Value(u32), // 0=empty, 1=compiling, 2=ready, 3=failed
+    generation: u32,
+    flags: u32,
+    tier: u32,
+    ro_lo: u64,
+    ro_hi: u64,
+    func_count: u64,
+    app_hash: u64, // 0 for shared DSC dylibs; FNV-1a host-path hash for per-App binaries (flags & 1)
+    name: [64]u8,
+    path: [192]u8,
+};
+
+pub const RegHeader = extern struct {
+    magic: u64,
+    version: u32,
+    epoch: std.atomic.Value(u32),
+    mod_count: std.atomic.Value(u32),
+    _pad: u32,
+    mods: [max_dyn_mods]RegModEntry,
+};
+
+pub const DynModSlot = struct {
+    map_base: std.atomic.Value(usize) = .init(0),
+    map_len: usize = 0,
+    code_base: usize = 0,
+    code_end: usize = 0,
+    hash_ptr: ?[*]const AotSlot = null,
+    hash_mask: usize = 0,
+    hash_shift: u6 = 0,
+    ro_lo: u64 = 0,
+    ro_hi: u64 = 0,
+    generation: u32 = 0,
+
+    pub inline fn lookup(self: *const DynModSlot, pc: u64) ?AotFn {
+        if (pc < self.ro_lo or pc >= self.ro_hi or (pc & 3) != 0) return null;
+        const slots = self.hash_ptr orelse return null;
+        const mask = self.hash_mask;
+        var idx: usize = @intCast(((pc >> 2) *% hash_mult) >> self.hash_shift);
+        while (true) {
+            const spc = slots[idx].guest_pc;
+            if (spc == pc) return @ptrFromInt(self.code_base + slots[idx].code_off);
+            if (spc == 0) return null;
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    pub inline fn containsRip(self: *const DynModSlot, rip: u64) bool {
+        if (self.map_base.load(.acquire) == 0) return false;
+        return rip >= self.code_base and rip < self.code_end;
+    }
+
+    pub fn findFuncPcForRip(self: *const DynModSlot, rip: u64) u64 {
+        if (!self.containsRip(rip)) return 0;
+        const rel: u32 = @intCast(rip - self.code_base);
+        const slots = self.hash_ptr orelse return 0;
+        const count = self.hash_mask + 1;
+        for (0..count) |i| {
+            const sl = slots[i];
+            if (sl.guest_pc != 0 and rel >= sl.code_off and rel < sl.code_off + sl.code_size) {
+                return sl.guest_pc;
+            }
+        }
+        return 0;
+    }
+};
+
+// Allocated via mmap(PRIVATE|ANONYMOUS) so it lives in pkey=0 memory and is safe to read in guest PKRU!
+pub const DynRegistry = struct {
+    reg_hdr: ?*const RegHeader = null,
+    reg_len: usize = 0,
+    seen_epoch: std.atomic.Value(u32) = .init(0),
+    l1_epoch: std.atomic.Value(u32) = .init(0),
+    mod_count: std.atomic.Value(u32) = .init(0),
+    sync_lock: std.atomic.Value(u32) = .init(0),
+    aotd_fd: std.atomic.Value(i32) = .init(-1),
+    my_app_hash: std.atomic.Value(u64) = .init(0),
+    aotd_path_len: u32 = 0,
+    aotd_path: [108]u8 = @splat(0),
+    // Per-process dedup bitset for 2 MiB DSC VA buckets (4096 buckets = 8 GiB span)
+    miss_bits: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    mods: [max_dyn_mods]DynModSlot = @splat(.{}),
+};
+
+const SockAddrUn = extern struct {
+    family: u16,
+    path: [108]u8,
+};
+
+const AotdMsg = extern struct {
+    magic: u32,
+    kind: u32, // 1 = DSC miss PC, 3 = hot PC sample
+    pc: u64,
+};
+
+fn initDynRegistry() usize {
+    if (comptime !linux_x86_64) return 0;
+    const reg_c = std.c.getenv("IDROID_AOT_REGISTRY") orelse return 0;
+    const reg_path = std.mem.sliceTo(reg_c, 0);
+    if (reg_path.len == 0) return 0;
+
+    const os = std.os.linux;
+    const sz = std.mem.alignForward(usize, @sizeOf(DynRegistry), 4096);
+    const mem = os.mmap(null, sz, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (os.errno(mem) != .SUCCESS) return 0;
+    const dyn: *DynRegistry = @ptrFromInt(mem);
+    dyn.* = .{};
+
+    var pbuf: [512]u8 = undefined;
+    if (reg_path.len < pbuf.len) {
+        @memcpy(pbuf[0..reg_path.len], reg_path);
+        pbuf[reg_path.len] = 0;
+        const fd = std.c.open(@ptrCast(&pbuf), .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd >= 0) {
+            defer _ = std.c.close(fd);
+            const rsz_raw = os.lseek(fd, 0, 2);
+            const rsz: isize = @bitCast(rsz_raw);
+            if (rsz >= @as(isize, @sizeOf(RegHeader))) {
+                const rmap = os.mmap(null, @intCast(rsz), .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
+                if (os.errno(rmap) == .SUCCESS) {
+                    const hdr: *const RegHeader = @ptrFromInt(rmap);
+                    if (hdr.magic == reg_magic_value and hdr.version == reg_version) {
+                        dyn.reg_hdr = hdr;
+                        dyn.reg_len = @intCast(rsz);
+                    } else {
+                        _ = os.munmap(@ptrFromInt(rmap), @intCast(rsz));
+                    }
+                }
+            }
+        }
+    }
+
+    if (std.c.getenv("IDROID_AOTD_SOCK")) |sock_c| {
+        const sp = std.mem.sliceTo(sock_c, 0);
+        if (sp.len > 0 and sp.len < dyn.aotd_path.len) {
+            @memcpy(dyn.aotd_path[0..sp.len], sp);
+            dyn.aotd_path[sp.len] = 0;
+            dyn.aotd_path_len = @intCast(sp.len);
+        }
+    }
+
+    syncDynamicModules(dyn);
+    return mem;
+}
+
+fn sendAotdMsg(dyn: *DynRegistry, kind: u32, pc: u64) void {
+    if (comptime !linux_x86_64) return;
+    if (dyn.aotd_path_len == 0) return;
+    const os = std.os.linux;
+    var fd = dyn.aotd_fd.load(.acquire);
+    if (fd < 0) {
+        const s_rc = os.socket(1, 2 | 0x800 | 0x80000, 0); // AF_UNIX, SOCK_DGRAM|NONBLOCK|CLOEXEC
+        if (os.errno(s_rc) != .SUCCESS) return;
+        const new_fd: i32 = @intCast(s_rc);
+        if (dyn.aotd_fd.cmpxchgStrong(-1, new_fd, .acq_rel, .acquire)) |existing| {
+            _ = std.c.close(new_fd);
+            fd = existing;
+        } else {
+            fd = new_fd;
+        }
+    }
+    var addr = SockAddrUn{ .family = 1, .path = @splat(0) };
+    @memcpy(addr.path[0..dyn.aotd_path_len], dyn.aotd_path[0..dyn.aotd_path_len]);
+    const msg = AotdMsg{ .magic = aotd_msg_magic, .kind = kind, .pc = pc };
+    const addr_len: u32 = @intCast(2 + dyn.aotd_path_len + 1);
+    _ = os.sendto(fd, @ptrCast(&msg), @sizeOf(AotdMsg), 0x4040, @ptrCast(&addr), addr_len); // MSG_DONTWAIT|MSG_NOSIGNAL
+}
+
+fn mapDynModFile(path_z: [*:0]const u8, slot: *DynModSlot, gen: u32) bool {
+    if (comptime !linux_x86_64) return false;
+    const os = std.os.linux;
+    const fd = std.c.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return false;
+    defer _ = std.c.close(fd);
+    const sz_raw = os.lseek(fd, 0, 2);
+    const sz_signed: isize = @bitCast(sz_raw);
+    if (sz_signed < @as(isize, @sizeOf(AotHeader))) return false;
+    const map_len: usize = @intCast(sz_signed);
+    const raw_map = os.mmap(null, map_len, .{ .READ = true, .EXEC = true }, .{ .TYPE = .SHARED }, fd, 0);
+    if (os.errno(raw_map) != .SUCCESS) return false;
+    const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(raw_map);
+    _ = os.madvise(ptr, map_len, 14); // MADV_HUGEPAGE
+
+    const hdr: *const AotHeader = @ptrCast(@alignCast(ptr));
+    if (hdr.magic != magic_value or hdr.version != format_version or
+        hdr.hash_size < 2 or hdr.func_count >= hdr.hash_size or (hdr.hash_size & (hdr.hash_size - 1)) != 0 or
+        hdr.hash_offset < @sizeOf(AotHeader) or hdr.hash_offset % @alignOf(AotSlot) != 0 or
+        hdr.code_offset > map_len or hdr.hash_offset > hdr.code_offset or
+        hdr.hash_size > (hdr.code_offset - hdr.hash_offset) / @sizeOf(AotSlot) or
+        hdr.code_bytes > map_len - hdr.code_offset)
+    {
+        _ = os.munmap(ptr, map_len);
+        return false;
+    }
+
+    // Publish fields before releasing map_base. Never unmap an older generation in case a thread
+    // is currently executing inside it; old pages remain cleanly backed by disk/page-cache.
+    const log2_sz: u6 = @intCast(@ctz(hdr.hash_size));
+    slot.map_len = map_len;
+    slot.code_base = raw_map + @as(usize, @intCast(hdr.code_offset));
+    slot.code_end = slot.code_base + @as(usize, @intCast(hdr.code_bytes));
+    slot.hash_ptr = @ptrFromInt(raw_map + @as(usize, @intCast(hdr.hash_offset)));
+    slot.hash_mask = @intCast(hdr.hash_size - 1);
+    slot.hash_shift = @intCast(64 - @as(u7, log2_sz));
+    slot.ro_lo = hdr.ro_lo;
+    slot.ro_hi = hdr.ro_hi;
+    slot.generation = gen;
+    slot.map_base.store(raw_map, .release);
+    return true;
+}
+
+fn syncDynamicModules(dyn: *DynRegistry) void {
+    const hdr = dyn.reg_hdr orelse return;
+    const target_epoch = hdr.epoch.load(.acquire);
+    if (target_epoch == dyn.seen_epoch.load(.acquire)) return;
+    if (dyn.sync_lock.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) return;
+    defer dyn.sync_lock.store(0, .release);
+
+    const cur_epoch = hdr.epoch.load(.acquire);
+    if (cur_epoch == dyn.seen_epoch.load(.acquire)) return;
+    const count = @min(hdr.mod_count.load(.acquire), @as(u32, max_dyn_mods));
+    var changed = false;
+    for (0..count) |i| {
+        const ent = &hdr.mods[i];
+        if (ent.state.load(.acquire) != 2) continue;
+        if ((ent.flags & 1) != 0) {
+            const mh = dyn.my_app_hash.load(.acquire);
+            if (mh == 0 or ent.app_hash != mh) continue;
+        }
+        const local = &dyn.mods[i];
+        if (local.map_base.load(.acquire) != 0 and local.generation == ent.generation) continue;
+        if (ent.path[0] == 0) continue;
+        var pbuf: [192]u8 = ent.path;
+        pbuf[pbuf.len - 1] = 0;
+        if (mapDynModFile(@ptrCast(&pbuf), local, ent.generation)) {
+            changed = true;
+        }
+    }
+    if (count > dyn.mod_count.load(.acquire)) {
+        dyn.mod_count.store(count, .release);
+    }
+    if (changed) {
+        _ = dyn.l1_epoch.fetchAdd(1, .release);
+    }
+    dyn.seen_epoch.store(cur_epoch, .release);
+}
+
+inline fn lookupDynPkruSafe(dyn: *const DynRegistry, pc: u64) ?AotFn {
+    const count = dyn.mod_count.load(.acquire);
+    if (count == 0 or pc == 0 or (pc & 3) != 0) return null;
+    for (0..count) |i| {
+        const m = &dyn.mods[i];
+        if (m.map_base.load(.acquire) == 0) continue;
+        if (pc >= m.ro_lo and pc < m.ro_hi) {
+            if (m.lookup(pc)) |f| return f;
+        }
+    }
+    return null;
+}
+
+inline fn setL1Entry(st: *const AotState, pc: u64, fn_addr: u64) void {
+    const l1_ptr = st.aot_l1_ptr;
+    if (l1_ptr == 0) return;
+    const l1: [*]machine.AotL1Entry = @ptrFromInt(l1_ptr);
+    const l1_idx: usize = @intCast(((pc >> 2) ^ (pc >> 15)) & (machine.aot_l1_size - 1));
+    l1[l1_idx] = .{ .guest_pc = pc, .host_fn = fn_addr };
+}
+
+inline fn maybeNotifyDscMiss(dyn: *DynRegistry, st: *const AotState, pc: u64) void {
+    if (pc < 0x180000000 or dyn.aotd_path_len == 0) return;
+    const bucket: usize = @intCast(((pc - 0x180000000) >> 21) & 4095);
+    const word_idx = bucket >> 6;
+    const bit: u64 = @as(u64, 1) << @intCast(bucket & 63);
+    if ((dyn.miss_bits[word_idx].load(.monotonic) & bit) != 0) return;
+    const prev = dyn.miss_bits[word_idx].fetchOr(bit, .monotonic);
+    if ((prev & bit) != 0) return;
+    const pkru = st.pku_jit_pkru;
+    if (pkru != 0) machine.writePkru(0);
+    sendAotdMsg(dyn, 1, pc);
+    if (pkru != 0) machine.writePkru(pkru);
+}
+
 threadlocal var t_aot_depth: u32 = 0;
 
 extern fn idroid_aot_enter(st: *AotState, fn_ptr: AotFn, rsp_slot: *u64) callconv(.c) u64;
@@ -162,9 +449,37 @@ pub noinline fn runFastInPkru(m: *Machine, start_pc: u64, stop_pc: u64, skip_io:
     var pc = start_pc;
     var skip = skip_io.*;
     const use_aot = (st.aot_hash_ptr != 0 and m.direct_base == 0);
+    const dyn_opt: ?*DynRegistry = if (m.aot_dyn_ptr != 0) @ptrFromInt(m.aot_dyn_ptr) else null;
     while (stop_pc == 0 or pc != stop_pc) {
-        if (use_aot and pc >= ro_lo and pc < ro_hi and pc != skip and m.aot_depth < 64) {
-            if (lookupFastFromState(st, pc)) |aot_fn| {
+        if (use_aot and pc != skip and m.aot_depth < 64) {
+            var found_fn: ?AotFn = null;
+            if (pc >= ro_lo and pc < ro_hi) {
+                found_fn = lookupFastFromState(st, pc);
+            }
+            if (found_fn == null) {
+                if (dyn_opt) |dyn| {
+                    if (dyn.reg_hdr) |rh| {
+                        if (rh.epoch.load(.acquire) != dyn.seen_epoch.load(.acquire)) {
+                            const pkru = st.pku_jit_pkru;
+                            if (pkru != 0) machine.writePkru(0);
+                            syncDynamicModules(dyn);
+                            if (pkru != 0) machine.writePkru(pkru);
+                        }
+                    }
+                    const le = dyn.l1_epoch.load(.acquire);
+                    if (m.aot_dyn_l1_epoch != le) {
+                        m.aot_cache = .{};
+                        m.aot_dyn_l1_epoch = le;
+                    }
+                    if (lookupDynPkruSafe(dyn, pc)) |dfn| {
+                        setL1Entry(st, pc, @intFromPtr(dfn));
+                        found_fn = dfn;
+                    } else if (pc >= 0x180000000) {
+                        maybeNotifyDscMiss(dyn, st, pc);
+                    }
+                }
+            }
+            if (found_fn) |aot_fn| {
                 st.pc = pc;
                 st.budget = @bitCast(m.budget);
                 const prev_rsp = m.aot_recovery_rsp;
@@ -232,6 +547,64 @@ fn aotStepOne(st: *AotState, pc: u64) callconv(.c) u64 {
         if (pkru != 0) machine.writePkru(pkru);
         return 0;
     };
+    // Phase 1 fast-path: handle SVC #0x80 directly without ARM64 decode() / op.run() / error unwind!
+    if (word == 0xd400_1001) {
+        const expected_pc = pc +% 4;
+        // Ultra-fast in-place B_gettimeofday (x16 == 116, tz/abs_out == 0): zero reader drop & zero C++ bridge!
+        if (comptime linux_x86_64) {
+            if (m.regs.x[16] == 116 and m.direct_base == 0 and m.regs.x[2] == 0) {
+                const tv_ptr = m.regs.x[0];
+                if (tv_ptr == 0 or (tv_ptr >= m.guest_lo and tv_ptr + 16 <= m.guest_hi)) {
+                    var ts: std.os.linux.timespec = undefined;
+                    if (std.os.linux.clock_gettime(.REALTIME, &ts) == 0) {
+                        if (tv_ptr != 0) {
+                            const out_tv: *[2]i64 = @ptrFromInt(tv_ptr);
+                            out_tv[0] = ts.sec;
+                            out_tv[1] = @divTrunc(ts.nsec, 1000);
+                        }
+                        m.regs.x[0] = 0;
+                        m.regs.x[1] = 0;
+                        m.regs.nzcv &= ~@as(u32, 0x2000_0000); // clear carry (no error)
+                        m.regs.pc = expected_pc;
+                        st.budget = @bitCast(m.budget);
+                        if (pkru != 0) machine.writePkru(pkru);
+                        return expected_pc;
+                    }
+                }
+            }
+        }
+        if (!m.suspended_jit and (m.aot_recovery_rsp & 1) == 0) {
+            if (m.in_place_svc_fn) |svc_fn| {
+                m.exit = .none;
+                m.regs.pc = expected_pc;
+                const was_reader = m.in_shared_reader;
+                if (was_reader) {
+                    m.in_shared_reader = false;
+                    shared_cache.global.exitReader();
+                }
+                const cont = svc_fn(m.in_place_svc_ctx, expected_pc);
+                if (was_reader) {
+                    shared_cache.global.enterReader(m);
+                    m.in_shared_reader = true;
+                    shared_cache.global.syncGlobalInvalidations(m, false);
+                }
+                m.budget = dispatch.poll_interval;
+                st.budget = @bitCast(m.budget);
+                if (cont != 0 and m.regs.pc == expected_pc and m.exit == .none) {
+                    if (pkru != 0) machine.writePkru(pkru);
+                    return expected_pc;
+                }
+                if (m.exit == .none) m.exit = .preempted;
+                if (pkru != 0) machine.writePkru(pkru);
+                return 0;
+            }
+        }
+        m.exit = .{ .supervisor_call = 0x80 };
+        m.regs.pc = expected_pc;
+        st.budget = @bitCast(m.budget);
+        if (pkru != 0) machine.writePkru(pkru);
+        return 0;
+    }
     const op = decode(word, pc);
     const next = op.run(m, &op, pc) catch {
         if (m.exit == .supervisor_call and !m.suspended_jit and (m.aot_recovery_rsp & 1) == 0) {
@@ -299,6 +672,29 @@ fn aotCallFallback(st: *AotState, target_pc: u64, expected_lr: u64) callconv(.c)
         m.aot_depth -= 1;
     }
 
+    // Dynamic Multi-Module AOT check (populates L1 cache so every future call hits in 3 cycles!)
+    if (skip_pc == 0 and m.aot_dyn_ptr != 0) {
+        const dyn: *DynRegistry = @ptrFromInt(m.aot_dyn_ptr);
+        if (dyn.reg_hdr) |rh| {
+            if (rh.epoch.load(.acquire) != dyn.seen_epoch.load(.acquire)) {
+                const pkru = st.pku_jit_pkru;
+                if (pkru != 0) machine.writePkru(0);
+                syncDynamicModules(dyn);
+                if (pkru != 0) machine.writePkru(pkru);
+            }
+        }
+        const le = dyn.l1_epoch.load(.acquire);
+        if (m.aot_dyn_l1_epoch != le) {
+            m.aot_cache = .{};
+            m.aot_dyn_l1_epoch = le;
+        }
+        if (lookupDynPkruSafe(dyn, real_target)) |dfn| {
+            setL1Entry(st, real_target, @intFromPtr(dfn));
+        } else if (real_target >= 0x180000000) {
+            maybeNotifyDscMiss(dyn, st, real_target);
+        }
+    }
+
     // FAST PATH (ZERO WRPKRU!): stay in guest PKRU and chain recent JIT + AOT blocks until expected_lr!
     // Inside guest PKRU: pass full range [0x180000000..~0) for DSC so <non-dsc> skips AotSlot[] with zero ikernel global reads!
     const cur_pc = runFastInPkru(m, real_target, expected_lr, &skip_pc, 0x180000000, ~@as(u64, 0));
@@ -349,6 +745,18 @@ fn aotPollBudget(st: *AotState) callconv(.c) u32 {
     if (m.in_shared_reader) {
         shared_cache.global.pollReader(m);
     }
+    if (m.aot_dyn_ptr != 0) {
+        const dyn: *DynRegistry = @ptrFromInt(m.aot_dyn_ptr);
+        if (dyn.reg_hdr) |rh| {
+            if (rh.epoch.load(.acquire) != dyn.seen_epoch.load(.acquire)) {
+                syncDynamicModules(dyn);
+            }
+        }
+        m.aot_hot_poll_ctr +%= 1;
+        if ((m.aot_hot_poll_ctr & 15) == 0 and st.pc != 0) {
+            sendAotdMsg(dyn, 3, st.pc);
+        }
+    }
     const stop = m.pause_requested.load(.acquire) or
         m.application_yield.load(.acquire) or
         m.exit != .none;
@@ -374,47 +782,94 @@ pub const AotImage = struct {
     func_count: u64 = 0,
     ro_lo: u64 = 0,
     ro_hi: u64 = 0,
+    dyn_ptr: std.atomic.Value(usize) = .init(0),
 
     pub inline fn isEnabled(self: *const AotImage) bool {
         return self.map_base.load(.acquire) != 0;
     }
 
     pub inline fn containsRip(self: *const AotImage, rip: u64) bool {
-        if (!self.isEnabled()) return false;
-        return rip >= self.code_base and rip < self.code_end;
+        if (self.isEnabled() and rip >= self.code_base and rip < self.code_end) return true;
+        const dp = self.dyn_ptr.load(.acquire);
+        if (dp != 0) {
+            const dyn: *const DynRegistry = @ptrFromInt(dp);
+            const cnt = dyn.mod_count.load(.acquire);
+            for (0..cnt) |i| {
+                if (dyn.mods[i].containsRip(rip)) return true;
+            }
+        }
+        return false;
     }
 
     pub inline fn lookup(self: *const AotImage, pc: u64) ?AotFn {
         if (pc == 0 or (pc & 3) != 0) return null;
-        const slots = self.hash_ptr orelse return null;
-        const mask = self.hash_mask;
-        var idx: usize = @intCast(((pc >> 2) *% hash_mult) >> self.hash_shift);
-        while (true) {
-            const spc = slots[idx].guest_pc;
-            if (spc == pc) {
-                return @ptrFromInt(self.code_base + slots[idx].code_off);
+        if (self.hash_ptr) |slots| {
+            const mask = self.hash_mask;
+            var idx: usize = @intCast(((pc >> 2) *% hash_mult) >> self.hash_shift);
+            while (true) {
+                const spc = slots[idx].guest_pc;
+                if (spc == pc) {
+                    return @ptrFromInt(self.code_base + slots[idx].code_off);
+                }
+                if (spc == 0) break;
+                idx = (idx + 1) & mask;
             }
-            if (spc == 0) return null;
-            idx = (idx + 1) & mask;
         }
+        const dp = self.dyn_ptr.load(.acquire);
+        if (dp != 0) {
+            const dyn: *const DynRegistry = @ptrFromInt(dp);
+            return lookupDynPkruSafe(dyn, pc);
+        }
+        return null;
     }
 
     pub fn findFuncPcForRip(self: *const AotImage, rip: u64) u64 {
-        if (!self.containsRip(rip)) return 0;
-        const rel: u32 = @intCast(rip - self.code_base);
-        const slots = self.hash_ptr orelse return 0;
-        const count = self.hash_mask + 1;
-        for (0..count) |i| {
-            const s = slots[i];
-            if (s.guest_pc != 0 and rel >= s.code_off and rel < s.code_off + s.code_size) {
-                return s.guest_pc;
+        if (self.isEnabled() and rip >= self.code_base and rip < self.code_end) {
+            const rel: u32 = @intCast(rip - self.code_base);
+            const slots = self.hash_ptr orelse return 0;
+            const count = self.hash_mask + 1;
+            for (0..count) |i| {
+                const sl = slots[i];
+                if (sl.guest_pc != 0 and rel >= sl.code_off and rel < sl.code_off + sl.code_size) {
+                    return sl.guest_pc;
+                }
+            }
+            return 0;
+        }
+        const dp = self.dyn_ptr.load(.acquire);
+        if (dp != 0) {
+            const dyn: *const DynRegistry = @ptrFromInt(dp);
+            const cnt = dyn.mod_count.load(.acquire);
+            for (0..cnt) |i| {
+                const fpc = dyn.mods[i].findFuncPcForRip(rip);
+                if (fpc != 0) return fpc;
             }
         }
         return 0;
     }
 
+    pub fn setAppHash(self: *AotImage, app_hash: u64) void {
+        if (comptime !linux_x86_64) return;
+        if (self.dyn_ptr.load(.acquire) == 0) {
+            const dp = initDynRegistry();
+            if (dp != 0) self.dyn_ptr.store(dp, .release);
+        }
+        const dp = self.dyn_ptr.load(.acquire);
+        if (dp != 0) {
+            const dyn: *DynRegistry = @ptrFromInt(dp);
+            dyn.my_app_hash.store(app_hash, .release);
+            // Force resync so this process picks up its own App AOT module if already compiled!
+            dyn.seen_epoch.store(0, .release);
+            syncDynamicModules(dyn);
+        }
+    }
+
     pub fn loadFromEnv(self: *AotImage) bool {
         if (comptime !linux_x86_64) return false;
+        if (self.dyn_ptr.load(.acquire) == 0) {
+            const dp = initDynRegistry();
+            if (dp != 0) self.dyn_ptr.store(dp, .release);
+        }
         if (self.isEnabled()) return true;
         const c_path = std.c.getenv("IDROID_AOT_IMAGE") orelse return false;
         const path = std.mem.sliceTo(c_path, 0);
@@ -532,6 +987,17 @@ pub const AotImage = struct {
                 st.aot_stats_calls = resolveLibcClockGettime();
                 m.aot_cache = .{};
                 st.aot_l1_ptr = l1_addr;
+            }
+            const dp = self.dyn_ptr.load(.acquire);
+            if (dp != 0) {
+                m.aot_dyn_ptr = dp;
+                const dyn: *DynRegistry = @ptrFromInt(dp);
+                syncDynamicModules(dyn);
+                const le = dyn.l1_epoch.load(.acquire);
+                if (m.aot_dyn_l1_epoch != le) {
+                    m.aot_cache = .{};
+                    m.aot_dyn_l1_epoch = le;
+                }
             }
         } else if (st.aot_hash_ptr != 0) {
             st.aot_l1_ptr = 0;

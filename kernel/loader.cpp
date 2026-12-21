@@ -42,6 +42,47 @@
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
+#if defined(__linux__) && defined(__x86_64__)
+#include <sys/socket.h>
+#include <sys/un.h>
+extern "C" void idroid_aot_set_app_hash(uint64_t app_hash);
+namespace {
+uint64_t aot_fnv1a(const char* s) {
+  uint64_t h = 14695981039346656037ull;
+  for (; *s; ++s) { h ^= static_cast<unsigned char>(*s); h *= 1099511628211ull; }
+  return h ? h : 1;
+}
+void aot_notify_app_macho(const char* host_path, uint64_t mh) {
+  const char* sock_path = getenv("IDROID_AOTD_SOCK");
+  if (!sock_path || !sock_path[0] || !host_path || !host_path[0]) return;
+  const uint64_t h = aot_fnv1a(host_path);
+  idroid_aot_set_app_hash(h);
+  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) return;
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  size_t slen = strnlen(sock_path, sizeof(addr.sun_path) - 1);
+  memcpy(addr.sun_path, sock_path, slen);
+  struct __attribute__((packed)) AppMsg {
+    uint32_t magic;
+    uint32_t kind;
+    uint64_t base_va;
+    uint64_t app_hash;
+    char path[384];
+  } msg{};
+  msg.magic = 0x414f5452u; // "AOTR"
+  msg.kind = 2u;           // APP_MACHO
+  msg.base_va = mh;
+  msg.app_hash = h;
+  size_t plen = strnlen(host_path, sizeof(msg.path) - 1);
+  memcpy(msg.path, host_path, plen);
+  (void)sendto(fd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL,
+               reinterpret_cast<const sockaddr*>(&addr),
+               static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + slen + 1));
+  close(fd);
+}
+}  // namespace
+#endif
 
 namespace idroid::loader {
 
@@ -1336,11 +1377,14 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     uint64_t ceiling = g_cache.base ? g_cache.base : vm::guest_hi();
     if (hi <= kMainStackGuard && kMainStackGuard < ceiling) ceiling = kMainStackGuard;
     if (lo < hi && hi + vm::kPage <= ceiling) {
-      uint32_t r = 0;
-      if (getrandom(&r, sizeof r, 0) != sizeof r) r = static_cast<uint32_t>(getpid());
-      uint64_t max_pages = (ceiling - hi) / vm::kPage;
-      uint64_t cap = max_pages < 0x400ull ? max_pages : 0x400ull;  // up to 16 MiB
-      uint64_t cand = (1ull + (r % cap)) * vm::kPage;
+      uint64_t cand = vm::kPage; // 0x4000 deterministic slide when dynamic AOT daemon is active
+      if (!getenv("IDROID_AOTD_SOCK")) {
+        uint32_t r = 0;
+        if (getrandom(&r, sizeof r, 0) != sizeof r) r = static_cast<uint32_t>(getpid());
+        uint64_t max_pages = (ceiling - hi) / vm::kPage;
+        uint64_t cap = max_pages < 0x400ull ? max_pages : 0x400ull;  // up to 16 MiB
+        cand = (1ull + (r % cap)) * vm::kPage;
+      }
       // Exclude any slide that would overlap the fixed main stack or its guard page.
       if (lo + cand >= kMainStackTop || hi + cand <= kMainStackGuard) slide = cand;
     }
@@ -1460,6 +1504,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   register_file(dev, st.st_ino, canonical);
   out->dev = dev;
   out->ino = st.st_ino;
+#if defined(__linux__) && defined(__x86_64__)
+  if (filetype == 2) aot_notify_app_macho(host, slide);
+#endif
   return 0;
 }
 

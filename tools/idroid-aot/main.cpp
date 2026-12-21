@@ -284,7 +284,7 @@ static bool link_objects_flat(const std::vector<CompiledObj>& objs, FlatAotImage
 }
 
 static bool write_aot_file(const std::string& out_path, const DyldSharedCache& dsc,
-                           const FlatAotImage& img, const LiftStats& total) {
+                           const FlatAotImage& img, const LiftStats& total, bool tight_range) {
     // Power-of-2 hash table with < 50% load factor
     uint64_t hsz = 1024;
     while (hsz < img.func_map.size() * 2 + 64) hsz <<= 1;
@@ -309,8 +309,18 @@ static bool write_aot_file(const std::string& out_path, const DyldSharedCache& d
     hdr.flags = IDROID_AOT_FLAG_PKU_SHIELD | IDROID_AOT_FLAG_AVX512;
     hdr.dsc_uuid_lo = dsc.uuid_lo;
     hdr.dsc_uuid_hi = dsc.uuid_hi;
-    hdr.ro_lo = dsc.ro_lo;
-    hdr.ro_hi = dsc.ro_hi;
+    if (tight_range && !img.func_map.empty()) {
+        uint64_t lo = ~0ull, hi = 0;
+        for (const auto& [pc, os] : img.func_map) {
+            if (pc < lo) lo = pc;
+            if (pc + 4 > hi) hi = pc + 4;
+        }
+        hdr.ro_lo = lo;
+        hdr.ro_hi = hi;
+    } else {
+        hdr.ro_lo = dsc.ro_lo;
+        hdr.ro_hi = dsc.ro_hi;
+    }
     hdr.func_count = img.func_map.size();
     hdr.hash_size = hsz;
     hdr.hash_offset = hash_off;
@@ -344,7 +354,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> dylibs;
     std::vector<std::pair<std::string, uint64_t>> extra_machos;
     int jobs = 64;
-    bool cold_outline = false, native_hle = true;
+    bool cold_outline = false, native_hle = true, tight_range = false;
     size_t batch_sz = 96;
     std::unordered_map<uint64_t, uint64_t> heat;
     int opt_num = 2; // -O2 default (fast compile, 99% of -O3 quality), -O3 optional
@@ -368,6 +378,7 @@ int main(int argc, char** argv) {
                                           strtoull(spec.substr(at + 1).c_str(), nullptr, 16));
             }
         } else if (!strcmp(argv[i], "--outline-cold")) cold_outline = true;
+        else if (!strcmp(argv[i], "--tight-range")) tight_range = true;
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) {
             std::ifstream file(argv[++i]);
             if (!file) { fprintf(stderr, "Cannot open profile %s\n", argv[i]); return 1; }
@@ -379,7 +390,7 @@ int main(int argc, char** argv) {
             batch_sz = std::clamp<size_t>(strtoul(argv[++i], nullptr, 10), 1, 1024);
         else if (!strcmp(argv[i], "--dylib") && i + 1 < argc) dylibs.push_back(argv[++i]);
     }
-    if (dylibs.empty()) {
+    if (dylibs.empty() && extra_machos.empty()) {
         // Default hot iOS 27.2.1 system libraries driven directly by our 1000Hz SpringBoard/backboardd profile!
         dylibs = {
             "libobjc.A.dylib", "CoreFoundation", "QuartzCore", "UIKitCore",
@@ -421,11 +432,13 @@ int main(int argc, char** argv) {
     }
 
     std::vector<FuncInfo> raw_funcs;
-    dsc.collect_functions_and_hle(dylibs, raw_funcs);
+    if (!dylibs.empty()) dsc.collect_functions_and_hle(dylibs, raw_funcs, native_hle);
     // Test instruction-by-instruction state equivalence separately from HLE
     // calls, whose contract is the library ABI including callee-saved registers.
     if (!native_hle) {
-        raw_funcs.insert(raw_funcs.end(), dsc.hle_slow_funcs.begin(), dsc.hle_slow_funcs.end());
+        if (!tight_range) {
+            raw_funcs.insert(raw_funcs.end(), dsc.hle_slow_funcs.begin(), dsc.hle_slow_funcs.end());
+        }
         dsc.hle_slow_funcs.clear();
         dsc.hle_map.clear();
     }
@@ -637,7 +650,7 @@ int main(int argc, char** argv) {
     if (!link_objects_flat(objs, img)) return 1;
     for (uint64_t spc : total.loop_skipped_pcs) img.func_map.erase(spc);
     printf("  Loop-step_one skipped (routed to native JIT): %llu funcs\n", (unsigned long long)total.funcs_loop_skipped);
-    if (!write_aot_file(out_path, dsc, img, total)) return 1;
+    if (!write_aot_file(out_path, dsc, img, total, tight_range)) return 1;
     auto t2 = std::chrono::steady_clock::now();
 
     double compile_s = std::chrono::duration<double>(t1 - t0).count();

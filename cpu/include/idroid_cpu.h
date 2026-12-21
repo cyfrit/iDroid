@@ -136,6 +136,8 @@ bool idroid_cpu_handle_fault(IdroidCpuEngine* engine,
                              uint64_t* out_recovery_rip,
                              uint64_t* out_recovery_rax);
 
+void idroid_aot_set_app_hash(uint64_t app_hash);
+
 #ifdef __cplusplus
 }
 #endif

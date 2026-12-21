@@ -390,3 +390,7 @@ pub const direct_mem_mod = direct_mem;
 comptime {
     _ = counter;
 }
+
+export fn idroid_aot_set_app_hash(app_hash: u64) callconv(.c) void {
+    aot.global.setAppHash(app_hash);
+}

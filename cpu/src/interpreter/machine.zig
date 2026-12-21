@@ -182,6 +182,9 @@ pub const Machine = struct {
     in_place_svc_fn: ?*const fn (?*anyopaque, u64) callconv(.c) u32 = null,
     in_place_svc_ctx: ?*anyopaque = null,
     aot_cache: AotThreadCache = .{},
+    aot_dyn_ptr: usize = 0,
+    aot_dyn_l1_epoch: u32 = 0,
+    aot_hot_poll_ctr: u32 = 0,
     pac_cache: PacCache = .{},
 
     pub fn clearSharedThreadCaches(m: *Machine) void {

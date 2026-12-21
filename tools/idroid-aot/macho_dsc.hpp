@@ -146,6 +146,7 @@ public:
         if (rd_le<uint32_t>(mm) != 0xfeedfacfu) return 0;
         uint32_t ncmds = rd_le<uint32_t>(mm + 16);
         size_t off = 32;
+        uint64_t text_vmaddr = 0;
         uint64_t text_sect_lo = 0, text_sect_hi = 0;
         uint64_t auth_stubs_lo = 0, auth_stubs_hi = 0;
         uint64_t objc_stubs_lo = 0, objc_stubs_hi = 0;
@@ -173,6 +174,7 @@ public:
                     if (base_va + vmaddr + vmsize > ro_hi) ro_hi = base_va + vmaddr + vmsize;
                 }
                 if (memcmp(mm + off + 8, "__TEXT", 6) == 0) {
+                    text_vmaddr = vmaddr;
                     size_t soff = off + 72;
                     for (uint32_t s = 0; s < nsects && soff + 80 <= off + cmdsize; ++s, soff += 80) {
                         char sname[17]{};
@@ -203,7 +205,7 @@ public:
         if (fn_off && fn_sz && fn_off + fn_sz <= flen && text_sect_hi > text_sect_lo) {
             std::vector<uint64_t> starts;
             size_t pos = 0;
-            uint64_t cur = base_va;
+            uint64_t cur = base_va + text_vmaddr;
             while (pos < fn_sz) {
                 uint64_t delta = read_uleb128(mm + fn_off, fn_sz, pos);
                 if (delta == 0) break;
@@ -357,7 +359,8 @@ public:
     }
 
     void collect_functions_and_hle(const std::vector<std::string>& want_dylibs,
-                                   std::vector<FuncInfo>& out_funcs) {
+                                   std::vector<FuncInfo>& out_funcs,
+                                   bool include_hle_imgs = true) {
         if (!main_mm_) return;
         uint32_t ioff = rd_le<uint32_t>(main_mm_ + 0x18);
         uint32_t icnt = rd_le<uint32_t>(main_mm_ + 0x1c);
@@ -381,7 +384,7 @@ public:
             for (const auto& w : want_dylibs) {
                 if (w == short_name || w == full_path) { want = true; break; }
             }
-            if (!want && !is_hle_img) continue;
+            if (!want && (!include_hle_imgs || !is_hle_img)) continue;
 
             const uint8_t* mh = vm_ptr(mh_va, 32);
             if (!mh || rd_le<uint32_t>(mh) != 0xfeedfacfu) continue;
